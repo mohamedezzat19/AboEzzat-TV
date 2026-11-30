@@ -48,7 +48,6 @@ internal sealed class MediaHeaderProxy : IDisposable
     private readonly object _startLock = new();
     private TcpListener? _listener;
     private CancellationTokenSource? _lifetime;
-    private HttpClient? _http;
     private Task? _acceptTask;
     private int _port;
     private bool _disposed;
@@ -63,9 +62,27 @@ internal sealed class MediaHeaderProxy : IDisposable
         string id = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         var normalizedHeaders = NormalizeHeaders(headers);
         var cookieOrigin = GetCookieOrigin(rootUri, normalizedHeaders);
-        var state = new ProxySessionState(rootUri, cookieOrigin, normalizedHeaders);
+
+        // Each session owns its handler so DNS validation and the actual socket
+        // connection use the same resolved addresses (no DNS-rebinding gap).
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.None,
+            UseCookies = false,
+            MaxConnectionsPerServer = MaxConcurrentClients,
+            ConnectTimeout = TimeSpan.FromSeconds(15),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+        };
+        handler.ConnectCallback = (context, token) =>
+            ConnectValidatedAsync(context, rootUri, token);
+        var http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+        var state = new ProxySessionState(rootUri, cookieOrigin, normalizedHeaders, http);
         if (!_sessions.TryAdd(id, state))
+        {
+            http.Dispose();
             throw new InvalidOperationException("Could not create a media proxy session.");
+        }
         return new Session(this, id);
     }
 
@@ -75,17 +92,6 @@ internal sealed class MediaHeaderProxy : IDisposable
         {
             ThrowIfDisposed();
             if (_listener is not null) return;
-
-            var handler = new SocketsHttpHandler
-            {
-                AllowAutoRedirect = false,
-                AutomaticDecompression = DecompressionMethods.None,
-                UseCookies = false,
-                MaxConnectionsPerServer = MaxConcurrentClients,
-                ConnectTimeout = TimeSpan.FromSeconds(15),
-                PooledConnectionLifetime = TimeSpan.FromMinutes(5)
-            };
-            _http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
 
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start(64);
@@ -229,7 +235,7 @@ internal sealed class MediaHeaderProxy : IDisposable
 
             using var headerTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             headerTimeout.CancelAfter(TimeSpan.FromSeconds(45));
-            var response = await _http!.SendAsync(
+            var response = await session.Http.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, headerTimeout.Token).ConfigureAwait(false);
 
             if (!IsRedirect(response.StatusCode) || response.Headers.Location is null || redirect == MaxRedirects)
@@ -499,6 +505,133 @@ internal sealed class MediaHeaderProxy : IDisposable
         return result;
     }
 
+    private static async ValueTask<Stream> ConnectValidatedAsync(
+        SocketsHttpConnectionContext context, Uri rootUri, CancellationToken token)
+    {
+        string host = context.DnsEndPoint.Host;
+        IPAddress[] addresses = IPAddress.TryParse(host, out var literal)
+            ? new[] { literal }
+            : await Dns.GetHostAddressesAsync(host, token).ConfigureAwait(false);
+
+        if (addresses.Length == 0)
+            throw new HttpRequestException("The media host did not resolve to an IP address.");
+
+        // Reject mixed public/private DNS answers as well: otherwise the handler could
+        // select a private address after a public one failed.
+        foreach (var address in addresses)
+        {
+            if (!IsAddressAllowed(rootUri, host, context.DnsEndPoint.Port, address))
+                throw new HttpRequestException("The media URL resolves to a restricted network address.");
+        }
+
+        SocketException? lastError = null;
+        foreach (var address in addresses)
+        {
+            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+            {
+                NoDelay = true
+            };
+            try
+            {
+                await socket.ConnectAsync(
+                    new IPEndPoint(address, context.DnsEndPoint.Port), token).ConfigureAwait(false);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (SocketException ex)
+            {
+                socket.Dispose();
+                lastError = ex;
+            }
+        }
+
+        throw new HttpRequestException("Could not connect to the validated media host.", lastError);
+    }
+
+    internal static bool IsAddressAllowed(
+        Uri rootUri, string targetHost, int targetPort, IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6)
+            address = address.MapToIPv4();
+
+        if (IPAddress.IsLoopback(address))
+        {
+            bool sameLoopbackOrigin = rootUri.Port == targetPort
+                && rootUri.Host.Equals(targetHost, StringComparison.OrdinalIgnoreCase)
+                && (rootUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                    || (IPAddress.TryParse(rootUri.Host, out var rootAddress)
+                        && IPAddress.IsLoopback(rootAddress)));
+            return sameLoopbackOrigin;
+        }
+
+        byte[] bytes = address.GetAddressBytes();
+        if (address.AddressFamily == AddressFamily.InterNetwork)
+        {
+            bool privateLan = bytes[0] == 10
+                || (bytes[0] == 172 && bytes[1] is >= 16 and <= 31)
+                || (bytes[0] == 192 && bytes[1] == 168);
+            if (privateLan)
+                return IsExplicitLocalRoot(rootUri);
+
+            // Reject unspecified, shared, link-local, protocol-assignment,
+            // documentation, benchmarking, multicast and reserved IPv4 ranges.
+            if (bytes[0] == 0
+                || (bytes[0] == 100 && bytes[1] is >= 64 and <= 127)
+                || (bytes[0] == 169 && bytes[1] == 254)
+                || (bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 0)
+                || (bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 2)
+                || (bytes[0] == 192 && bytes[1] == 88 && bytes[2] == 99)
+                || (bytes[0] == 198 && bytes[1] is 18 or 19)
+                || (bytes[0] == 198 && bytes[1] == 51 && bytes[2] == 100)
+                || (bytes[0] == 203 && bytes[1] == 0 && bytes[2] == 113)
+                || bytes[0] >= 224)
+                return false;
+
+            return true;
+        }
+
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (address.IsIPv6LinkLocal || address.IsIPv6Multicast
+                || address.Equals(IPAddress.IPv6Any))
+                return false;
+
+            // Unique-local IPv6 is allowed only for an explicitly selected LAN source.
+            bool uniqueLocal = (bytes[0] & 0xFE) == 0xFC;
+            if (uniqueLocal)
+                return IsExplicitLocalRoot(rootUri);
+
+            // Documentation-only IPv6 prefix (2001:db8::/32).
+            if (bytes[0] == 0x20 && bytes[1] == 0x01
+                && bytes[2] == 0x0D && bytes[3] == 0xB8)
+                return false;
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsExplicitLocalRoot(Uri rootUri)
+    {
+        if (IPAddress.TryParse(rootUri.Host, out var address))
+        {
+            if (address.IsIPv4MappedToIPv6)
+                address = address.MapToIPv4();
+
+            byte[] bytes = address.GetAddressBytes();
+            return IPAddress.IsLoopback(address)
+                || (address.AddressFamily == AddressFamily.InterNetwork
+                    && (bytes[0] == 10
+                        || (bytes[0] == 172 && bytes[1] is >= 16 and <= 31)
+                        || (bytes[0] == 192 && bytes[1] == 168)))
+                || (address.AddressFamily == AddressFamily.InterNetworkV6
+                    && (bytes[0] & 0xFE) == 0xFC);
+        }
+
+        return rootUri.Host.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
+            || rootUri.Host.EndsWith(".lan", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool IsHttpUri(Uri? uri) =>
         uri is not null && (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
             || uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase));
@@ -528,7 +661,11 @@ internal sealed class MediaHeaderProxy : IDisposable
         await stream.WriteAsync(body, token).ConfigureAwait(false);
     }
 
-    private void RemoveSession(string id) => _sessions.TryRemove(id, out _);
+    private void RemoveSession(string id)
+    {
+        if (_sessions.TryRemove(id, out var session))
+            session.Http.Dispose();
+    }
 
     private void ThrowIfDisposed()
     {
@@ -543,14 +680,15 @@ internal sealed class MediaHeaderProxy : IDisposable
             _disposed = true;
             try { _lifetime?.Cancel(); } catch { }
             try { _listener?.Stop(); } catch { }
+            foreach (var session in _sessions.Values)
+                session.Http.Dispose();
             _sessions.Clear();
-            _http?.Dispose();
             _lifetime?.Dispose();
         }
     }
 
     private sealed record ProxySessionState(
-        Uri RootUri, Uri CookieOriginUri, Dictionary<string, string> Headers);
+        Uri RootUri, Uri CookieOriginUri, Dictionary<string, string> Headers, HttpClient Http);
     private sealed record LocalRequest(string Method, string Target, Dictionary<string, string> Headers);
 
     internal sealed class Session : IDisposable
