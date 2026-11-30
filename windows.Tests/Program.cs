@@ -155,6 +155,10 @@ static void RunAddressPolicyTests()
         "An explicitly selected private-LAN media source could not reach another private LAN host.");
     Assert(!MediaHeaderProxy.IsAddressAllowed(lanRoot, "169.254.1.1", 80, IPAddress.Parse("169.254.1.1")),
         "A private-LAN media source was allowed to reach a link-local address.");
+    Assert(!MediaHeaderProxy.IsAddressAllowed(publicRoot, "100.64.1.1", 80, IPAddress.Parse("100.64.1.1")),
+        "A public media session was allowed to reach a carrier-grade NAT address.");
+    Assert(!MediaHeaderProxy.IsAddressAllowed(publicRoot, "fec0::1", 80, IPAddress.Parse("fec0::1")),
+        "A public media session was allowed to reach a deprecated IPv6 site-local address.");
     Assert(MediaHeaderProxy.IsAddressAllowed(ulaRoot, "fd00::20", 80, IPAddress.Parse("fd00::20")),
         "An explicitly selected IPv6 ULA media source could not reach a ULA host.");
     Assert(MediaHeaderProxy.IsAddressAllowed(loopbackRoot, "127.0.0.1", 8200, IPAddress.Loopback),
