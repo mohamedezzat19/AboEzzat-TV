@@ -633,8 +633,7 @@ internal sealed class MediaHeaderProxy : IDisposable
                 address = address.MapToIPv4();
 
             byte[] bytes = address.GetAddressBytes();
-            return IPAddress.IsLoopback(address)
-                || (address.AddressFamily == AddressFamily.InterNetwork
+            return (address.AddressFamily == AddressFamily.InterNetwork
                     && (bytes[0] == 10
                         || (bytes[0] == 172 && bytes[1] is >= 16 and <= 31)
                         || (bytes[0] == 192 && bytes[1] == 168)))
