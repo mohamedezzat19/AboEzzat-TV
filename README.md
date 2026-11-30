@@ -82,7 +82,7 @@ https://github.com/mohamedezzat19/AboEzzat-TV/actions/runs/46393137072
 
 ## التثبيت والاختبار المطلوبان
 
-1. أحدث بناء مكتمل ومتحقق منه هو تشغيل GitHub Actions رقم 100. نزّل Artifact باسم `AboEzzat-TV-Windows-Setup` من [صفحة التشغيل 101](https://github.com/mohamedezzat19/AboEzzat-TV/actions/runs/46393137072).
+1. أحدث بناء مكتمل ومتحقق منه هو تشغيل GitHub Actions رقم 101. نزّل Artifact باسم `AboEzzat-TV-Windows-Setup` من [صفحة التشغيل 101](https://github.com/mohamedezzat19/AboEzzat-TV/actions/runs/46393137072).
 2. حجم الـArtifact 131,568,149 بايت، وبصمته SHA-256 `8070737208faf0596e0d8973cfa5f6d1eca01fa8f945b286224d47b08b748355`. يتضمن فحوص Proxy وحد HLS وسياسة الوجهات وإصلاحات تحذيرات البناء. لا يثبت هذا تشغيل المثبّت أو تشغيل بث فعلي؛ ويشمل هذا البناء أيقونة التنزيل vector الجديدة.
 3. فك ضغط الـArtifact وشغّل `AboEzzat-TV-Setup.exe` على Windows x64. إذا لم يكن WebView2 Runtime موجودًا، اتبع رابط Microsoft الرسمي الذي يعرضه المثبّت.
 4. وافق على قاعدة جدار الحماية للشبكة الخاصة، ولا تفتح المنفذ على الإنترنت العام.
