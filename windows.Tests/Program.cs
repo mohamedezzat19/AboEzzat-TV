@@ -8,6 +8,8 @@ using AboEzzatReceiver.Windows;
 await RunBoundedPlaylistTestsAsync();
 await RunHeaderAndRangeProxyTestAsync();
 await RunHlsRewriteProxyTestAsync();
+RunAddressPolicyTests();
+await RunRedirectToOtherLoopbackIsBlockedAsync();
 
 Console.WriteLine("All MediaHeaderProxy regression checks passed.");
 
@@ -136,6 +138,63 @@ static async Task RunHlsRewriteProxyTestAsync()
         "Both the segment and EXT-X-KEY URI were not rewritten.");
 
     Console.WriteLine("PASS: HLS segment and EXT-X-KEY URIs rewritten through the local proxy.");
+}
+
+static void RunAddressPolicyTests()
+{
+    var publicRoot = new Uri("https://media.example/master.m3u8");
+    var lanRoot = new Uri("http://192.168.1.10:8080/master.m3u8");
+    var loopbackRoot = new Uri("http://127.0.0.1:8200/master.m3u8");
+    var ulaRoot = new Uri("http://[fd00::10]:8080/master.m3u8");
+
+    Assert(MediaHeaderProxy.IsAddressAllowed(publicRoot, "1.1.1.1", 443, IPAddress.Parse("1.1.1.1")),
+        "A public media destination was unexpectedly blocked.");
+    Assert(!MediaHeaderProxy.IsAddressAllowed(publicRoot, "192.168.1.50", 80, IPAddress.Parse("192.168.1.50")),
+        "A public media session was allowed to reach a private LAN address.");
+    Assert(MediaHeaderProxy.IsAddressAllowed(lanRoot, "192.168.1.50", 80, IPAddress.Parse("192.168.1.50")),
+        "An explicitly selected private-LAN media source could not reach another private LAN host.");
+    Assert(!MediaHeaderProxy.IsAddressAllowed(lanRoot, "169.254.1.1", 80, IPAddress.Parse("169.254.1.1")),
+        "A private-LAN media source was allowed to reach a link-local address.");
+    Assert(MediaHeaderProxy.IsAddressAllowed(ulaRoot, "fd00::20", 80, IPAddress.Parse("fd00::20")),
+        "An explicitly selected IPv6 ULA media source could not reach a ULA host.");
+    Assert(MediaHeaderProxy.IsAddressAllowed(loopbackRoot, "127.0.0.1", 8200, IPAddress.Loopback),
+        "A loopback test/source could not reach its exact origin.");
+    Assert(!MediaHeaderProxy.IsAddressAllowed(loopbackRoot, "127.0.0.1", 8201, IPAddress.Loopback),
+        "A loopback media source was allowed to reach a different local service port.");
+
+    Console.WriteLine("PASS: public roots cannot reach private LAN destinations.");
+    Console.WriteLine("PASS: explicitly selected LAN roots retain private IPv4/IPv6 source support.");
+    Console.WriteLine("PASS: link-local and unrelated loopback services are blocked.");
+}
+
+static async Task RunRedirectToOtherLoopbackIsBlockedAsync()
+{
+    await using var blockedTarget = new OneShotHttpServer(_ =>
+        Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\\r\\nContent-Length: 4\\r\\nConnection: close\\r\\n\\r\\nnope"));
+
+    await using var redirectOrigin = new OneShotHttpServer(_ =>
+    {
+        string location = new Uri(blockedTarget.BaseUri, "private-service").AbsoluteUri;
+        return Encoding.ASCII.GetBytes(
+            "HTTP/1.1 302 Found\\r\\n" +
+            "Location: " + location + "\\r\\n" +
+            "Content-Length: 0\\r\\n" +
+            "Connection: close\\r\\n\\r\\n");
+    });
+
+    using var proxy = new MediaHeaderProxy();
+    Uri source = new(redirectOrigin.BaseUri, "redirect.m3u8");
+    using var session = proxy.CreateSession(source, null);
+    using var client = new HttpClient();
+    using var response = await client.GetAsync(session.GetProxyUri(source));
+    await redirectOrigin.RequestTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+    Assert(response.StatusCode == HttpStatusCode.BadGateway,
+        "A redirect from the selected loopback origin to another local service was not blocked.");
+    Assert(!blockedTarget.RequestTask.IsCompleted,
+        "The proxy connected to the unrelated local service after a redirect.");
+
+    Console.WriteLine("PASS: redirects to a different loopback service are blocked before connection.");
 }
 
 static void Assert(bool condition, string message)
