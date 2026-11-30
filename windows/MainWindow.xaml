@@ -147,8 +147,13 @@
          <Button Content="⚙" Click="Settings_Click" Style="{StaticResource PlayerIconButton}" ToolTip="إعدادات الريسيفر"/>
          <Button x:Name="SubtitleButton" Content="CC" Click="Subtitle_Click" Style="{StaticResource PlayerIconButton}"
                  FontSize="16" ToolTip="البحث عن ترجمة عربية"/>
-         <Button x:Name="DownloadButton" Content="↓" Click="DownloadCurrentMedia_Click"
-                 Style="{StaticResource PlayerIconButton}" ToolTip="تنزيل ملف الفيديو المباشر"/>
+         <Button x:Name="DownloadButton" Click="DownloadCurrentMedia_Click"
+                 Style="{StaticResource PlayerIconButton}" ToolTip="تنزيل ملف الفيديو المباشر">
+          <Path Data="M12,3 L12,14 M7,9 L12,14 L17,9 M4,17 L4,20 L20,20 L20,17"
+                Width="22" Height="22" Stretch="Uniform" Fill="Transparent"
+                Stroke="#F5F7FF" StrokeThickness="2.1"
+                StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+         </Button>
          <Button x:Name="RepeatButton" Content="↻" Click="Repeat_Click"
                  Style="{StaticResource PlayerIconButton}" ToolTip="إيقاف التكرار"/>
         </StackPanel>
