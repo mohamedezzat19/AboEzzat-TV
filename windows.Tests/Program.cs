@@ -170,16 +170,16 @@ static void RunAddressPolicyTests()
 static async Task RunRedirectToOtherLoopbackIsBlockedAsync()
 {
     await using var blockedTarget = new OneShotHttpServer(_ =>
-        Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\\r\\nContent-Length: 4\\r\\nConnection: close\\r\\n\\r\\nnope"));
+        Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"));
 
     await using var redirectOrigin = new OneShotHttpServer(_ =>
     {
         string location = new Uri(blockedTarget.BaseUri, "private-service").AbsoluteUri;
         return Encoding.ASCII.GetBytes(
-            "HTTP/1.1 302 Found\\r\\n" +
-            "Location: " + location + "\\r\\n" +
-            "Content-Length: 0\\r\\n" +
-            "Connection: close\\r\\n\\r\\n");
+            "HTTP/1.1 302 Found\r\n" +
+            "Location: " + location + "\r\n" +
+            "Content-Length: 0\r\n" +
+            "Connection: close\r\n\r\n");
     });
 
     using var proxy = new MediaHeaderProxy();
