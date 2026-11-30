@@ -591,8 +591,9 @@ internal sealed class MediaHeaderProxy : IDisposable
 
         if (address.AddressFamily == AddressFamily.InterNetworkV6)
         {
+            bool siteLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0;
             if (address.IsIPv6LinkLocal || address.IsIPv6Multicast
-                || address.Equals(IPAddress.IPv6Any))
+                || address.Equals(IPAddress.IPv6Any) || siteLocal)
                 return false;
 
             // Unique-local IPv6 is allowed only for an explicitly selected LAN source.
@@ -600,9 +601,17 @@ internal sealed class MediaHeaderProxy : IDisposable
             if (uniqueLocal)
                 return IsExplicitLocalRoot(rootUri);
 
-            // Documentation-only IPv6 prefix (2001:db8::/32).
-            if (bytes[0] == 0x20 && bytes[1] == 0x01
-                && bytes[2] == 0x0D && bytes[3] == 0xB8)
+            // Only global-unicast IPv6 is accepted for non-local media sources.
+            if (bytes[0] < 0x20 || bytes[0] > 0x3F)
+                return false;
+
+            // Reject documentation and transition ranges that can encode private IPv4 targets.
+            bool documentation = bytes[0] == 0x20 && bytes[1] == 0x01
+                && bytes[2] == 0x0D && bytes[3] == 0xB8;
+            bool teredo = bytes[0] == 0x20 && bytes[1] == 0x01
+                && bytes[2] == 0x00 && bytes[3] == 0x00;
+            bool sixToFour = bytes[0] == 0x20 && bytes[1] == 0x02;
+            if (documentation || teredo || sixToFour)
                 return false;
 
             return true;
@@ -629,7 +638,8 @@ internal sealed class MediaHeaderProxy : IDisposable
         }
 
         return rootUri.Host.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
-            || rootUri.Host.EndsWith(".lan", StringComparison.OrdinalIgnoreCase);
+            || rootUri.Host.EndsWith(".lan", StringComparison.OrdinalIgnoreCase)
+            || rootUri.Host.EndsWith(".home.arpa", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsHttpUri(Uri? uri) =>
