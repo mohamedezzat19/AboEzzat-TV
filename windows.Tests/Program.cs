@@ -145,6 +145,7 @@ static void RunAddressPolicyTests()
     var publicRoot = new Uri("https://media.example/master.m3u8");
     var lanRoot = new Uri("http://192.168.1.10:8080/master.m3u8");
     var loopbackRoot = new Uri("http://127.0.0.1:8200/master.m3u8");
+    var ipv6LoopbackRoot = new Uri("http://[::1]:8200/master.m3u8");
     var ulaRoot = new Uri("http://[fd00::10]:8080/master.m3u8");
 
     Assert(MediaHeaderProxy.IsAddressAllowed(publicRoot, "1.1.1.1", 443, IPAddress.Parse("1.1.1.1")),
@@ -165,6 +166,8 @@ static void RunAddressPolicyTests()
         "A loopback test/source could not reach its exact origin.");
     Assert(!MediaHeaderProxy.IsAddressAllowed(loopbackRoot, "127.0.0.1", 8201, IPAddress.Loopback),
         "A loopback media source was allowed to reach a different local service port.");
+    Assert(MediaHeaderProxy.IsAddressAllowed(ipv6LoopbackRoot, "::1", 8200, IPAddress.IPv6Loopback),
+        "An IPv6 loopback media source could not reach its exact origin.");
 
     Console.WriteLine("PASS: public roots cannot reach private LAN destinations.");
     Console.WriteLine("PASS: explicitly selected LAN roots retain private IPv4/IPv6 source support.");
