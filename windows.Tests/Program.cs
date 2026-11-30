@@ -166,6 +166,10 @@ static void RunAddressPolicyTests()
         "A loopback test/source could not reach its exact origin.");
     Assert(!MediaHeaderProxy.IsAddressAllowed(loopbackRoot, "127.0.0.1", 8201, IPAddress.Loopback),
         "A loopback media source was allowed to reach a different local service port.");
+    Assert(!MediaHeaderProxy.IsAddressAllowed(loopbackRoot, "192.168.1.50", 80, IPAddress.Parse("192.168.1.50")),
+        "A loopback-only root was incorrectly treated as permission to access the LAN.");
+    Assert(!MediaHeaderProxy.IsAddressAllowed(lanRoot, "127.0.0.1", 8200, IPAddress.Loopback),
+        "A private-LAN media source was allowed to reach a loopback service.");
     Assert(MediaHeaderProxy.IsAddressAllowed(ipv6LoopbackRoot, "::1", 8200, IPAddress.IPv6Loopback),
         "An IPv6 loopback media source could not reach its exact origin.");
 
