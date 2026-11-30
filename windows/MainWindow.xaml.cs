@@ -38,7 +38,6 @@ public partial class MainWindow : Window
             AllowSynchronousContinuations = false
         });
     private CancellationTokenSource? _serverCts;
-    private UdpClient? _discoveryClient;
     private bool _isFullscreen;
     private int _playRequestVersion;
     private long _mediaRequestSequence;
@@ -322,8 +321,9 @@ public partial class MainWindow : Window
                 mediaUrl = q["url"] ?? q["video"];
                 audioUrl = q["audio"];
                 command = q["command"]?.Trim().ToLowerInvariant();
-                if (!string.IsNullOrWhiteSpace(q["images"]))
-                    imageUrls.AddRange(q["images"].Split('|').Where(IsHttpUrl));
+                string? imagesQuery = q["images"];
+                if (!string.IsNullOrWhiteSpace(imagesQuery))
+                    imageUrls.AddRange(imagesQuery.Split('|').Where(IsHttpUrl));
             }
 
             bool valid = (string.IsNullOrWhiteSpace(mediaUrl) || IsHttpUrl(mediaUrl))
