@@ -11,8 +11,8 @@ AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\AboEzzat TV
 DefaultGroupName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputBaseFilename=AboEzzat-TV-Setup
 Compression=lzma2
@@ -39,7 +39,7 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""A
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch AboEzzat TV"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""AboEzzat TV Receiver"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""AboEzzat TV Receiver"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAboEzzatReceiverFirewallRule"
 
 [Code]
 const
