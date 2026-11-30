@@ -542,6 +542,11 @@ internal sealed class MediaHeaderProxy : IDisposable
                 socket.Dispose();
                 lastError = ex;
             }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
         }
 
         throw new HttpRequestException("Could not connect to the validated media host.", lastError);
