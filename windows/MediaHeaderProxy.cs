@@ -556,9 +556,9 @@ internal sealed class MediaHeaderProxy : IDisposable
         if (IPAddress.IsLoopback(address))
         {
             bool sameLoopbackOrigin = rootUri.Port == targetPort
-                && rootUri.Host.Equals(targetHost, StringComparison.OrdinalIgnoreCase)
-                && (rootUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-                    || (IPAddress.TryParse(rootUri.Host, out var rootAddress)
+                && rootUri.DnsSafeHost.Equals(targetHost, StringComparison.OrdinalIgnoreCase)
+                && (rootUri.DnsSafeHost.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                    || (IPAddress.TryParse(rootUri.DnsSafeHost, out var rootAddress)
                         && IPAddress.IsLoopback(rootAddress)));
             return sameLoopbackOrigin;
         }
@@ -622,7 +622,7 @@ internal sealed class MediaHeaderProxy : IDisposable
 
     private static bool IsExplicitLocalRoot(Uri rootUri)
     {
-        if (IPAddress.TryParse(rootUri.Host, out var address))
+        if (IPAddress.TryParse(rootUri.DnsSafeHost, out var address))
         {
             if (address.IsIPv4MappedToIPv6)
                 address = address.MapToIPv4();
@@ -637,9 +637,9 @@ internal sealed class MediaHeaderProxy : IDisposable
                     && (bytes[0] & 0xFE) == 0xFC);
         }
 
-        return rootUri.Host.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
-            || rootUri.Host.EndsWith(".lan", StringComparison.OrdinalIgnoreCase)
-            || rootUri.Host.EndsWith(".home.arpa", StringComparison.OrdinalIgnoreCase);
+        return rootUri.DnsSafeHost.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
+            || rootUri.DnsSafeHost.EndsWith(".lan", StringComparison.OrdinalIgnoreCase)
+            || rootUri.DnsSafeHost.EndsWith(".home.arpa", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsHttpUri(Uri? uri) =>
