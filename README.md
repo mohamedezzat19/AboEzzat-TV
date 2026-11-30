@@ -11,7 +11,7 @@
 
 https://github.com/mohamedezzat19/AboEzzat-TV/actions/runs/46392737050
 
-تحققت في #100 من نجاح اختبارات MediaHeaderProxy، وRestore وPublish Windows x64 وInno Setup وإنشاء Setup.exe ورفع Artifact. اسم الملف `AboEzzat-TV-Windows-Setup`، وحجم الـArtifact 131,564,220 بايت، ومعرّفه 15364917156، وبصمة SHA-256 المسجلة `3c4ee5d47a68d7f41a9332abd0fef08b7a80105deb7278eedaa4883b87aacf03`. رُفع في 30 نوفمبر 2026 وصلاحيته حتى 28 فبراير 2027. هذا البناء يتضمن سياسة فحص وجهات الشبكة واختبارات التحويلات. يتضمن هذا البناء إصلاح تحذيرات nullable وInno Setup. بعده أُضيفت أيقونة تنزيل vector في commit `bf736c62`، ويجري التحقق من المثبّت الذي يتضمنها في Actions #101. نجاح البناء والفحوص المحلية لا يثبت تثبيته أو نجاح تشغيل الوسائط والاتصال على جهاز Windows.
+تحققت في #100 من نجاح اختبارات MediaHeaderProxy، وRestore وPublish Windows x64 وInno Setup وإنشاء Setup.exe ورفع Artifact. اسم الملف `AboEzzat-TV-Windows-Setup`، وحجم الـArtifact 131,564,220 بايت، ومعرّفه 15364917156، وبصمة SHA-256 المسجلة `3c4ee5d47a68d7f41a9332abd0fef08b7a80105deb7278eedaa4883b87aacf03`. رُفع في 30 نوفمبر 2026 وصلاحيته حتى 28 فبراير 2027. هذا البناء يتضمن سياسة فحص وجهات الشبكة واختبارات التحويلات، كما يتضمن إصلاح تحذيرات nullable وInno Setup. بعده أُضيفت أيقونة تنزيل vector في commit `bf736c62`، ويجري التحقق من المثبّت الذي يتضمنها في Actions #101. نجاح البناء والفحوص المحلية لا يثبت تثبيته أو نجاح تشغيل الوسائط والاتصال على جهاز Windows.
 
 بعد البناء #86، أُضيف مشروع `windows.Tests` كبرنامج Console يُشغّل بأمر `dotnet run` وليس مشروع `dotnet test`. في Actions #100 اجتاز اختبارات حد HLS أثناء القراءة، وتمرير Origin وReferer وCookie وAccept وAccept-Language وUser-Agent، والحفاظ على Range وHTTP 206 وContent-Range، وإعادة كتابة رابط مقطع HLS ومفتاح `EXT-X-KEY`، وسياسة حظر الوجهات الخاصة والتحويل إلى خدمة loopback مختلفة. هذه فحوص على خادم محلي تجريبي وليست اختبار تشغيل بث فعلي أو تدقيقًا أمنيًا شاملًا.
 
@@ -82,8 +82,8 @@ https://github.com/mohamedezzat19/AboEzzat-TV/actions/runs/46392737050
 
 ## التثبيت والاختبار المطلوبان
 
-1. أحدث بناء مكتمل ومتحقق منه هو تشغيل GitHub Actions رقم 98. نزّل Artifact باسم `AboEzzat-TV-Windows-Setup` من [صفحة التشغيل 100](https://github.com/mohamedezzat19/AboEzzat-TV/actions/runs/46392737050).
-2. حجم الـArtifact 131,564,220 بايت، وبصمته SHA-256 `3c4ee5d47a68d7f41a9332abd0fef08b7a80105deb7278eedaa4883b87aacf03`. يتضمن فحوص Proxy وحد HLS وسياسة الوجهات. لا يثبت هذا تشغيل المثبّت أو تشغيل بث فعلي؛ أما أيقونة التنزيل vector المضافة بعده فتُبنى حاليًا في Actions #101.
+1. أحدث بناء مكتمل ومتحقق منه هو تشغيل GitHub Actions رقم 100. نزّل Artifact باسم `AboEzzat-TV-Windows-Setup` من [صفحة التشغيل 100](https://github.com/mohamedezzat19/AboEzzat-TV/actions/runs/46392737050).
+2. حجم الـArtifact 131,564,220 بايت، وبصمته SHA-256 `3c4ee5d47a68d7f41a9332abd0fef08b7a80105deb7278eedaa4883b87aacf03`. يتضمن فحوص Proxy وحد HLS وسياسة الوجهات وإصلاحات تحذيرات البناء. لا يثبت هذا تشغيل المثبّت أو تشغيل بث فعلي؛ أما أيقونة التنزيل vector المضافة بعده فتُبنى حاليًا في Actions #101.
 3. فك ضغط الـArtifact وشغّل `AboEzzat-TV-Setup.exe` على Windows x64. إذا لم يكن WebView2 Runtime موجودًا، اتبع رابط Microsoft الرسمي الذي يعرضه المثبّت.
 4. وافق على قاعدة جدار الحماية للشبكة الخاصة، ولا تفتح المنفذ على الإنترنت العام.
 5. وصّل الكمبيوتر والهاتف على الشبكة المحلية نفسها.
