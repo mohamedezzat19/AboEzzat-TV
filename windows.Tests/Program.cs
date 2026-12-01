@@ -12,7 +12,7 @@ await RunHlsRewriteProxyTestAsync();
 RunAddressPolicyTests();
 await RunRedirectToOtherLoopbackIsBlockedAsync();
 
-Console.WriteLine("All MediaHeaderProxy regression checks passed.");
+Console.WriteLine("All Windows receiver and MediaHeaderProxy regression checks passed.");
 
 
 static async Task RunTcpRequestOrderingTestAsync()

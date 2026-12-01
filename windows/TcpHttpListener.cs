@@ -51,7 +51,13 @@ internal sealed class TcpHttpListener : IDisposable
     public void Start()
     {
         if (_prefixes.Count == 0) throw new InvalidOperationException("No HTTP prefix configured.");
-        var prefix = new Uri(_prefixes[0]);
+        // The receiver config uses HttpListener-style wildcard syntax (http://+:port/).
+        // System.Uri rejects that host form; TcpListener binds IPAddress.Any anyway, so
+        // normalize only the authority before extracting the configured port.
+        string normalizedPrefix = _prefixes[0]
+            .Replace("://+:", "://0.0.0.0:", StringComparison.OrdinalIgnoreCase)
+            .Replace("://*:", "://0.0.0.0:", StringComparison.OrdinalIgnoreCase);
+        var prefix = new Uri(normalizedPrefix, UriKind.Absolute);
         _tcp = new TcpListener(IPAddress.Any, prefix.Port);
         _tcp.Start();
 
