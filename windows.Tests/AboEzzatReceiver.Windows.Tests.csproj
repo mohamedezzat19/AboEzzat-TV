@@ -7,5 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../windows/MediaHeaderProxy.cs" Link="MediaHeaderProxy.cs" />
+    <Compile Include="../windows/TcpHttpListener.cs" Link="TcpHttpListener.cs" />
+    <Compile Include="../windows/MediaRequestOrderGate.cs" Link="MediaRequestOrderGate.cs" />
   </ItemGroup>
 </Project>

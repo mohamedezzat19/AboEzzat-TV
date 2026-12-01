@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Text;
 using AboEzzatReceiver.Windows;
 
+await RunTcpRequestOrderingTestAsync();
 await RunBoundedPlaylistTestsAsync();
 await RunHeaderAndRangeProxyTestAsync();
 await RunHlsRewriteProxyTestAsync();
@@ -12,6 +13,92 @@ RunAddressPolicyTests();
 await RunRedirectToOtherLoopbackIsBlockedAsync();
 
 Console.WriteLine("All MediaHeaderProxy regression checks passed.");
+
+
+static async Task RunTcpRequestOrderingTestAsync()
+{
+    // Reserve an ephemeral port, then let the production TCP listener bind it.
+    using var reservation = new TcpListener(IPAddress.Loopback, 0);
+    reservation.Start();
+    int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+    reservation.Stop();
+
+    using var listener = new TcpHttpListener();
+    listener.Prefixes.Add($"http://+:{port}/");
+    listener.Start();
+
+    using var delayedClient = new TcpClient();
+    await delayedClient.ConnectAsync(IPAddress.Loopback, port);
+    await WaitForAcceptedSequenceAsync(listener, 1);
+
+    // Leave request 1 incomplete so one parser worker is held on a slow client.
+    NetworkStream delayedStream = delayedClient.GetStream();
+    byte[] partialOldRequest = Encoding.ASCII.GetBytes(
+        $"GET /?url=https%3A%2F%2Fmedia.example%2Fold.mp4 HTTP/1.1\\r\\n" +
+        $"Host: 127.0.0.1:{port}\\r\\n");
+    await delayedStream.WriteAsync(partialOldRequest);
+
+    using var newestClient = new TcpClient();
+    await newestClient.ConnectAsync(IPAddress.Loopback, port);
+    await WaitForAcceptedSequenceAsync(listener, 2);
+    byte[] newestRequest = Encoding.ASCII.GetBytes(
+        $"GET /?url=https%3A%2F%2Fmedia.example%2Fnew.mp4 HTTP/1.1\\r\\n" +
+        $"Host: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n");
+    await newestClient.GetStream().WriteAsync(newestRequest);
+
+    TcpHttpListenerContext newestContext =
+        await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(newestContext.AcceptSequence == 2,
+        "The complete newer request was not delivered while the older client was delayed.");
+
+    var orderGate = new MediaRequestOrderGate();
+    Assert(orderGate.TryAdvance(newestContext.AcceptSequence),
+        "The newest accepted media request was not allowed to become current.");
+
+    byte[] finishOldRequest = Encoding.ASCII.GetBytes(
+        "Connection: close\\r\\n\\r\\n");
+    await delayedStream.WriteAsync(finishOldRequest);
+
+    TcpHttpListenerContext delayedContext =
+        await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(delayedContext.AcceptSequence == 1,
+        "The delayed request did not retain its original TCP accept sequence.");
+    Assert(!orderGate.TryAdvance(delayedContext.AcceptSequence),
+        "An older request that finished parsing late replaced the newer media request.");
+    Assert(orderGate.IsCurrent(newestContext.AcceptSequence),
+        "The newest media request stopped being current after the stale request was rejected.");
+
+    using var stopClient = new TcpClient();
+    await stopClient.ConnectAsync(IPAddress.Loopback, port);
+    await WaitForAcceptedSequenceAsync(listener, 3);
+    byte[] stopRequest = Encoding.ASCII.GetBytes(
+        $"GET /?command=stop HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\n" +
+        "Connection: close\\r\\n\\r\\n");
+    await stopClient.GetStream().WriteAsync(stopRequest);
+
+    TcpHttpListenerContext stopContext =
+        await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(stopContext.AcceptSequence == 3, "The stop request lost its TCP accept order.");
+    Assert(orderGate.TryAdvance(stopContext.AcceptSequence),
+        "A newer stop command did not invalidate the current media operation.");
+    Assert(!orderGate.IsCurrent(newestContext.AcceptSequence),
+        "The old media operation remained current after a newer stop command.");
+
+    newestContext.Response.Close();
+    delayedContext.Response.Close();
+    stopContext.Response.Close();
+
+    Console.WriteLine("PASS: newer TCP request is delivered while an older client is still sending headers.");
+    Console.WriteLine("PASS: delayed older media request cannot replace a newer request.");
+    Console.WriteLine("PASS: newer stop command invalidates the previously current media operation.");
+}
+
+static async Task WaitForAcceptedSequenceAsync(TcpHttpListener listener, long expected)
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    while (listener.LastAcceptedSequence < expected)
+        await Task.Delay(10, timeout.Token);
+}
 
 static async Task RunBoundedPlaylistTestsAsync()
 {

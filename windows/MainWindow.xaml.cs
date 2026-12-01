@@ -43,7 +43,7 @@ public partial class MainWindow : Window
     private long _mediaRequestSequence;
     private long _latestMediaRequestSequence;
     private readonly object _mediaOperationSync = new();
-    private long _latestMediaOperationAcceptSequence;
+    private readonly MediaRequestOrderGate _mediaOperationOrder = new();
     private sealed record IncomingQueueItem(long AcceptSequence, string VideoUrl, string? AudioUrl,
         IReadOnlyDictionary<string, string> Headers);
     private sealed record PendingIncomingQueueItem(long AcceptSequence, string VideoUrl);
@@ -462,13 +462,12 @@ public partial class MainWindow : Window
     {
         lock (_mediaOperationSync)
         {
-            if (acceptedSequence <= _latestMediaOperationAcceptSequence)
+            if (!_mediaOperationOrder.TryAdvance(acceptedSequence))
             {
                 requestSequence = 0;
                 return false;
             }
 
-            _latestMediaOperationAcceptSequence = acceptedSequence;
             _hasProcessedMediaOperation = true;
             _incomingQueueSessionActive = startsQueueSession;
             _incomingQueueSessionStartSequence = acceptedSequence;
@@ -502,7 +501,7 @@ public partial class MainWindow : Window
                 return true;
             }
 
-            if (acceptedSequence <= _latestMediaOperationAcceptSequence
+            if (acceptedSequence <= _mediaOperationOrder.LatestSequence
                 || _hasProcessedMediaOperation
                 || _pendingIncomingQueue.Count >= MaxIncomingQueueItems - 1)
                 return false;
@@ -520,7 +519,7 @@ public partial class MainWindow : Window
         List<PendingIncomingQueueItem> pending;
         lock (_mediaOperationSync)
         {
-            if (_latestMediaOperationAcceptSequence != acceptedSequence
+            if (!_mediaOperationOrder.IsCurrent(acceptedSequence)
                 || _incomingQueueSessionActive != startsQueueSession)
                 return;
 
@@ -626,10 +625,9 @@ public partial class MainWindow : Window
     {
         lock (_mediaOperationSync)
         {
-            if (acceptedSequence <= _latestMediaOperationAcceptSequence)
+            if (!_mediaOperationOrder.TryAdvance(acceptedSequence))
                 return false;
 
-            _latestMediaOperationAcceptSequence = acceptedSequence;
             _hasProcessedMediaOperation = true;
             if (command is not ("prev" or "previous" or "next") || !_incomingQueueSessionActive)
             {
@@ -647,7 +645,7 @@ public partial class MainWindow : Window
     private bool IsCurrentMediaOperation(long acceptedSequence)
     {
         lock (_mediaOperationSync)
-            return _latestMediaOperationAcceptSequence == acceptedSequence;
+            return _mediaOperationOrder.IsCurrent(acceptedSequence);
     }
 
     private void InvalidatePendingMediaRequests()
@@ -658,8 +656,7 @@ public partial class MainWindow : Window
             // A local Stop/Home action cancels every request accepted before the click,
             // while requests accepted afterward remain eligible to play.
             long acceptedSequence = _listener?.LastAcceptedSequence ?? 0;
-            if (acceptedSequence > _latestMediaOperationAcceptSequence)
-                _latestMediaOperationAcceptSequence = acceptedSequence;
+            _mediaOperationOrder.AdvanceTo(acceptedSequence);
             _incomingQueueSessionActive = false;
             _hasProcessedMediaOperation = true;
             _incomingQueueSessionInvalidationSequence = acceptedSequence;
