@@ -34,16 +34,16 @@ static async Task RunTcpRequestOrderingTestAsync()
     // Leave request 1 incomplete so one parser worker is held on a slow client.
     NetworkStream delayedStream = delayedClient.GetStream();
     byte[] partialOldRequest = Encoding.ASCII.GetBytes(
-        $"GET /?url=https%3A%2F%2Fmedia.example%2Fold.mp4 HTTP/1.1\\r\\n" +
-        $"Host: 127.0.0.1:{port}\\r\\n");
+        $"GET /?url=https%3A%2F%2Fmedia.example%2Fold.mp4 HTTP/1.1\r\n" +
+        $"Host: 127.0.0.1:{port}\r\n");
     await delayedStream.WriteAsync(partialOldRequest);
 
     using var newestClient = new TcpClient();
     await newestClient.ConnectAsync(IPAddress.Loopback, port);
     await WaitForAcceptedSequenceAsync(listener, 2);
     byte[] newestRequest = Encoding.ASCII.GetBytes(
-        $"GET /?url=https%3A%2F%2Fmedia.example%2Fnew.mp4 HTTP/1.1\\r\\n" +
-        $"Host: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n");
+        $"GET /?url=https%3A%2F%2Fmedia.example%2Fnew.mp4 HTTP/1.1\r\n" +
+        $"Host: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     await newestClient.GetStream().WriteAsync(newestRequest);
 
     TcpHttpListenerContext newestContext =
@@ -56,7 +56,7 @@ static async Task RunTcpRequestOrderingTestAsync()
         "The newest accepted media request was not allowed to become current.");
 
     byte[] finishOldRequest = Encoding.ASCII.GetBytes(
-        "Connection: close\\r\\n\\r\\n");
+        "Connection: close\r\n\r\n");
     await delayedStream.WriteAsync(finishOldRequest);
 
     TcpHttpListenerContext delayedContext =
@@ -72,8 +72,8 @@ static async Task RunTcpRequestOrderingTestAsync()
     await stopClient.ConnectAsync(IPAddress.Loopback, port);
     await WaitForAcceptedSequenceAsync(listener, 3);
     byte[] stopRequest = Encoding.ASCII.GetBytes(
-        $"GET /?command=stop HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\n" +
-        "Connection: close\\r\\n\\r\\n");
+        $"GET /?command=stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n" +
+        "Connection: close\r\n\r\n");
     await stopClient.GetStream().WriteAsync(stopRequest);
 
     TcpHttpListenerContext stopContext =
