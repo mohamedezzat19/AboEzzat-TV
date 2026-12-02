@@ -77,9 +77,7 @@
          <Setter.Value>
           <ControlTemplate TargetType="Thumb">
            <Ellipse Fill="{TemplateBinding Background}" Stroke="{TemplateBinding BorderBrush}"
-                    StrokeThickness="1">
-            <Ellipse.Effect><DropShadowEffect Color="#2D8CFF" BlurRadius="12" ShadowDepth="0" Opacity="0.85"/></Ellipse.Effect>
-           </Ellipse>
+                    StrokeThickness="1"/>
           </ControlTemplate>
          </Setter.Value>
         </Setter>
