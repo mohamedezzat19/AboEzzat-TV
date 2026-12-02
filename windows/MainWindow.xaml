@@ -94,16 +94,28 @@
            <Grid Background="Transparent">
             <Track x:Name="PART_Track" IsDirectionReversed="{TemplateBinding IsDirectionReversed}">
              <Track.DecreaseRepeatButton>
-              <RepeatButton Style="{StaticResource SeekTrackButton}" Background="#2D8CFF"
+              <RepeatButton Style="{StaticResource SeekTrackButton}" Background="Transparent"
                             Command="{x:Static Slider.DecreaseLarge}"/>
              </Track.DecreaseRepeatButton>
-             <Track.Thumb><Thumb Style="{StaticResource SeekThumb}"/></Track.Thumb>
+             <Track.Thumb><Thumb x:Name="SeekThumbControl" Style="{StaticResource SeekThumb}"/></Track.Thumb>
              <Track.IncreaseRepeatButton>
-              <RepeatButton Style="{StaticResource SeekTrackButton}" Background="#34415D"
+              <RepeatButton Style="{StaticResource SeekTrackButton}" Background="Transparent"
                             Command="{x:Static Slider.IncreaseLarge}"/>
              </Track.IncreaseRepeatButton>
             </Track>
            </Grid>
+           <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+             <Setter TargetName="SeekThumbControl" Property="Effect">
+              <Setter.Value><DropShadowEffect Color="#2D8CFF" BlurRadius="18" ShadowDepth="0" Opacity="1"/></Setter.Value>
+             </Setter>
+            </Trigger>
+            <Trigger Property="IsMouseOver" Value="True">
+             <Setter TargetName="SeekThumbControl" Property="Effect">
+              <Setter.Value><DropShadowEffect Color="#2D8CFF" BlurRadius="14" ShadowDepth="0" Opacity="0.9"/></Setter.Value>
+             </Setter>
+            </Trigger>
+           </ControlTemplate.Triggers>
           </ControlTemplate>
          </Setter.Value>
         </Setter>
@@ -189,9 +201,6 @@
     </Border>
     <StackPanel x:Name="HomeQuickActions" Orientation="Horizontal" HorizontalAlignment="Right"
                 VerticalAlignment="Top" Margin="12" Panel.ZIndex="30">
-     <Button Content="⚙" Width="48" Height="44" Margin="0,0,8,0" Click="Settings_Click"
-             Background="#25345D" Foreground="#FFCF5E" FontSize="22" BorderThickness="0"
-             ToolTip="إعدادات الريسيفر"/>
      <Button Content="🌐" Width="48" Height="44" Click="Browser_Click"
              Background="#25345D" Foreground="White" FontSize="21" BorderThickness="0"
              ToolTip="فتح المتصفح الداخلي"/>
