@@ -7,14 +7,11 @@ using System.Threading.Channels;
 
 namespace AboEzzatReceiver.Windows;
 
-// Small HTTP/1.1 receiver built directly on TcpListener.
-// It deliberately avoids System.Net.HttpListener and HTTP.sys URLACL reservations.
 internal sealed class TcpHttpListener : IDisposable
 {
     private const int MaxConcurrentRequestParsers = 8;
     private const int PendingClientCapacity = 32;
     private static readonly TimeSpan RequestReadTimeout = TimeSpan.FromSeconds(15);
-
     private readonly List<string> _prefixes = new();
     private readonly Channel<AcceptedClient> _acceptedClients =
         Channel.CreateBounded<AcceptedClient>(new BoundedChannelOptions(PendingClientCapacity)
@@ -32,45 +29,33 @@ internal sealed class TcpHttpListener : IDisposable
             SingleWriter = false,
             AllowSynchronousContinuations = false
         });
-
     private TcpListener? _tcp;
     private CancellationTokenSource? _lifetime;
     private Task? _acceptTask;
     private Task[] _parserTasks = Array.Empty<Task>();
     private long _acceptedSequence;
     private volatile bool _isListening;
-
     public PrefixCollection Prefixes { get; }
     public bool IsListening => _isListening;
     public long LastAcceptedSequence => Interlocked.Read(ref _acceptedSequence);
-
     private sealed record AcceptedClient(TcpClient Client, long Sequence);
-
     public TcpHttpListener() => Prefixes = new PrefixCollection(_prefixes);
 
     public void Start()
     {
         if (_prefixes.Count == 0) throw new InvalidOperationException("No HTTP prefix configured.");
-        // The receiver config uses HttpListener-style wildcard syntax (http://+:port/).
-        // System.Uri rejects that host form; TcpListener binds IPAddress.Any anyway, so
-        // normalize only the authority before extracting the configured port.
         string normalizedPrefix = _prefixes[0]
             .Replace("://+:", "://0.0.0.0:", StringComparison.OrdinalIgnoreCase)
             .Replace("://*:", "://0.0.0.0:", StringComparison.OrdinalIgnoreCase);
         var prefix = new Uri(normalizedPrefix, UriKind.Absolute);
         _tcp = new TcpListener(IPAddress.Any, prefix.Port);
         _tcp.Start();
-
         _lifetime = new CancellationTokenSource();
         _isListening = true;
         var token = _lifetime.Token;
-
-        // Keep accepting sockets independently from HTTP parsing. A slow peer
-        // occupies one parser worker, not the TCP accept loop.
         _acceptTask = Task.Run(() => AcceptLoopAsync(token));
         _parserTasks = Enumerable.Range(0, MaxConcurrentRequestParsers)
-            .Select(_ => Task.Run(() => ParseWorkerAsync(token)))
-            .ToArray();
+            .Select(_ => Task.Run(() => ParseWorkerAsync(token))).ToArray();
         _ = CompleteReadyContextsAsync();
     }
 
@@ -83,16 +68,11 @@ internal sealed class TcpHttpListener : IDisposable
                 var client = await _tcp!.AcceptTcpClientAsync(token).ConfigureAwait(false);
                 client.NoDelay = true;
                 long sequence = Interlocked.Increment(ref _acceptedSequence);
-                try
-                {
-                    await _acceptedClients.Writer
-                        .WriteAsync(new AcceptedClient(client, sequence), token)
-                        .ConfigureAwait(false);
-                }
-                catch
+                if (!_acceptedClients.Writer.TryWrite(new AcceptedClient(client, sequence)))
                 {
                     client.Dispose();
-                    throw;
+                    System.Diagnostics.Debug.WriteLine(
+                        $"HTTP connection rejected (queue full, client {sequence}).");
                 }
             }
         }
@@ -103,10 +83,7 @@ internal sealed class TcpHttpListener : IDisposable
             _isListening = false;
             System.Diagnostics.Debug.WriteLine($"HTTP accept loop stopped: {ex.Message}");
         }
-        finally
-        {
-            _acceptedClients.Writer.TryComplete();
-        }
+        finally { _acceptedClients.Writer.TryComplete(); }
     }
 
     private async Task ParseWorkerAsync(CancellationToken token)
@@ -118,8 +95,7 @@ internal sealed class TcpHttpListener : IDisposable
                 TcpHttpListenerContext? context = null;
                 try
                 {
-                    context = await ReadContextAsync(accepted.Client, accepted.Sequence, token)
-                        .ConfigureAwait(false);
+                    context = await ReadContextAsync(accepted.Client, accepted.Sequence, token).ConfigureAwait(false);
                     await _readyContexts.Writer.WriteAsync(context, token).ConfigureAwait(false);
                     context = null;
                 }
@@ -145,25 +121,16 @@ internal sealed class TcpHttpListener : IDisposable
     {
         try
         {
-            if (_acceptTask is not null)
-                await _acceptTask.ConfigureAwait(false);
-            if (_parserTasks.Length > 0)
-                await Task.WhenAll(_parserTasks).ConfigureAwait(false);
+            if (_acceptTask is not null) await _acceptTask.ConfigureAwait(false);
+            if (_parserTasks.Length > 0) await Task.WhenAll(_parserTasks).ConfigureAwait(false);
         }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine($"HTTP parser shutdown: {ex.Message}");
-        }
-        finally
-        {
-            _readyContexts.Writer.TryComplete();
-        }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"HTTP parser shutdown: {ex.Message}"); }
+        finally { _readyContexts.Writer.TryComplete(); }
     }
 
     public async Task<TcpHttpListenerContext> GetContextAsync()
     {
-        if (_lifetime is null)
-            throw new InvalidOperationException("Receiver is not listening.");
+        if (_lifetime is null) throw new InvalidOperationException("Receiver is not listening.");
         return await _readyContexts.Reader.ReadAsync(_lifetime.Token).ConfigureAwait(false);
     }
 
@@ -177,7 +144,6 @@ internal sealed class TcpHttpListener : IDisposable
             using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
             requestTimeout.CancelAfter(RequestReadTimeout);
             var requestToken = requestTimeout.Token;
-
             var headerBytes = new List<byte>(1024);
             var one = new byte[1];
             while (headerBytes.Count < 32768)
@@ -190,7 +156,6 @@ internal sealed class TcpHttpListener : IDisposable
                     && headerBytes[n - 2] == 13 && headerBytes[n - 1] == 10) break;
             }
             if (headerBytes.Count >= 32768) throw new InvalidDataException("HTTP headers are too large.");
-
             string headerText = Encoding.ASCII.GetString(headerBytes.ToArray());
             var lines = headerText.Split("\r\n", StringSplitOptions.None);
             var requestLine = lines[0].Split(' ', 3);
@@ -201,12 +166,10 @@ internal sealed class TcpHttpListener : IDisposable
                 int colon = line.IndexOf(':');
                 if (colon > 0) headers[line[..colon].Trim()] = line[(colon + 1)..].Trim();
             }
-
             int contentLength = 0;
             if (headers.TryGetValue("Content-Length", out var length)
                 && (!int.TryParse(length, out contentLength) || contentLength < 0 || contentLength > 1_048_576))
                 throw new InvalidDataException("Invalid HTTP content length.");
-
             var body = new byte[contentLength];
             int offset = 0;
             while (offset < body.Length)
@@ -216,21 +179,14 @@ internal sealed class TcpHttpListener : IDisposable
                 if (read == 0) throw new EndOfStreamException("Incomplete HTTP request body.");
                 offset += read;
             }
-
             string host = headers.TryGetValue("Host", out var h)
-                ? h
-                : $"127.0.0.1:{((IPEndPoint)client.Client.LocalEndPoint!).Port}";
+                ? h : $"127.0.0.1:{((IPEndPoint)client.Client.LocalEndPoint!).Port}";
             var uri = new Uri(new Uri($"http://{host}"), requestLine[1]);
             var request = new TcpHttpListenerRequest(requestLine[0], uri, body,
                 headers.TryGetValue("Content-Type", out var ct) ? ct : null);
-            return new TcpHttpListenerContext(
-                request, new TcpHttpListenerResponse(client, stream), acceptSequence);
+            return new TcpHttpListenerContext(request, new TcpHttpListenerResponse(client, stream), acceptSequence);
         }
-        catch
-        {
-            client.Dispose();
-            throw;
-        }
+        catch { client.Dispose(); throw; }
     }
 
     public void Stop()
@@ -238,15 +194,10 @@ internal sealed class TcpHttpListener : IDisposable
         _isListening = false;
         try { _lifetime?.Cancel(); } catch { }
         try { _tcp?.Stop(); } catch { }
-
-        while (_acceptedClients.Reader.TryRead(out var accepted))
-            accepted.Client.Dispose();
+        while (_acceptedClients.Reader.TryRead(out var accepted)) accepted.Client.Dispose();
         while (_readyContexts.Reader.TryRead(out var context))
-        {
-            try { context.Response.Close(); } catch { }
-        }
+        { try { context.Response.Close(); } catch { } }
     }
-
     public void Close() => Stop();
     public void Dispose() => Stop();
 
@@ -263,14 +214,8 @@ internal sealed class TcpHttpListenerContext
     public TcpHttpListenerRequest Request { get; }
     public TcpHttpListenerResponse Response { get; }
     public long AcceptSequence { get; }
-
-    internal TcpHttpListenerContext(
-        TcpHttpListenerRequest request, TcpHttpListenerResponse response, long acceptSequence)
-    {
-        Request = request;
-        Response = response;
-        AcceptSequence = acceptSequence;
-    }
+    internal TcpHttpListenerContext(TcpHttpListenerRequest request, TcpHttpListenerResponse response, long acceptSequence)
+    { Request = request; Response = response; AcceptSequence = acceptSequence; }
 }
 
 internal sealed class TcpHttpListenerRequest
@@ -280,12 +225,9 @@ internal sealed class TcpHttpListenerRequest
     public Stream InputStream { get; }
     public Encoding ContentEncoding { get; } = Encoding.UTF8;
     public NameValueCollection QueryString { get; } = new();
-
     internal TcpHttpListenerRequest(string method, Uri url, byte[] body, string? contentType)
     {
-        HttpMethod = method;
-        Url = url;
-        InputStream = new MemoryStream(body, writable: false);
+        HttpMethod = method; Url = url; InputStream = new MemoryStream(body, writable: false);
         foreach (var pair in url.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             var parts = pair.Split('=', 2);
@@ -294,9 +236,7 @@ internal sealed class TcpHttpListenerRequest
             QueryString.Add(key, value);
         }
     }
-
-    private static string Decode(string value) =>
-        Uri.UnescapeDataString(value.Replace("+", " "));
+    private static string Decode(string value) => Uri.UnescapeDataString(value.Replace("+", " "));
 }
 
 internal sealed class TcpHttpListenerResponse
@@ -308,10 +248,8 @@ internal sealed class TcpHttpListenerResponse
     public string ContentType { get; set; } = "text/plain; charset=utf-8";
     public long ContentLength64 { get; set; } = -1;
     public Stream OutputStream { get; } = new MemoryStream();
-
     internal TcpHttpListenerResponse(TcpClient client, NetworkStream network)
     { _client = client; _network = network; }
-
     public void Close()
     {
         if (_closed) return;
@@ -320,10 +258,7 @@ internal sealed class TcpHttpListenerResponse
         {
             var body = ((MemoryStream)OutputStream).ToArray();
             string reason = StatusCode switch
-            {
-                200 => "OK", 204 => "No Content", 400 => "Bad Request",
-                404 => "Not Found", _ => "Response"
-            };
+            { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 404 => "Not Found", _ => "Response" };
             string headers = $"HTTP/1.1 {StatusCode} {reason}\r\nContent-Type: {ContentType}\r\nContent-Length: {body.Length}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
             byte[] head = Encoding.ASCII.GetBytes(headers);
             _network.Write(head, 0, head.Length);
@@ -331,11 +266,6 @@ internal sealed class TcpHttpListenerResponse
             _network.Flush();
         }
         catch { }
-        finally
-        {
-            OutputStream.Dispose();
-            _network.Dispose();
-            _client.Dispose();
-        }
+        finally { OutputStream.Dispose(); _network.Dispose(); _client.Dispose(); }
     }
 }
