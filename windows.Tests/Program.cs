@@ -6,6 +6,7 @@ using System.Text;
 using AboEzzatReceiver.Windows;
 
 await RunTcpRequestOrderingTestAsync();
+await TcpAdmissionSaturationTests.RunAsync();
 await RunBoundedPlaylistTestsAsync();
 await RunHeaderAndRangeProxyTestAsync();
 await RunHlsRewriteProxyTestAsync();
