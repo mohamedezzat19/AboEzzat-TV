@@ -45,14 +45,40 @@ internal static class TcpAdmissionSaturationTests
             await newestClient.ConnectAsync(IPAddress.Loopback, port);
             await WaitForAcceptedSequenceAsync(listener, 41);
 
-            // Current documented policy rejects the newest socket when the bounded
-            // accepted-client queue is full. This test captures the gap explicitly;
-            // the future admission-policy fix must change this assertion.
-            bool newestWasRejected = await ObservePeerCloseAsync(newestClient, TimeSpan.FromSeconds(3));
-            Assert(newestWasRejected,
-                "Expected the current full-queue policy to reject the newest socket; admission policy changed.");
+            // The full queue must evict its oldest pending socket, not the newest request.
+            bool evictedOldestWasClosed = await ObservePeerCloseAsync(stalledClients[8], TimeSpan.FromSeconds(3));
+            Assert(evictedOldestWasClosed,
+                "The oldest queued socket was not closed when the queue became saturated.");
 
-            Console.WriteLine("KNOWN GAP: newest media socket is rejected when all 8 parsers and 32 pending slots are occupied.");
+            bool newestWasClosed = await ObservePeerCloseAsync(newestClient, TimeSpan.FromMilliseconds(300));
+            Assert(!newestWasClosed,
+                "The newest socket was rejected instead of replacing the oldest pending socket.");
+
+            // Release parser workers and queued clients; the newest complete request must
+            // eventually emerge with its original accept sequence.
+            foreach (var client in stalledClients)
+            {
+                try { client.Dispose(); } catch { }
+            }
+
+            TcpHttpListenerContext? newestContext = null;
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
+            {
+                while (newestContext is null)
+                {
+                    TcpHttpListenerContext context =
+                        await listener.GetContextAsync().WaitAsync(timeout.Token);
+                    if (context.AcceptSequence == 41)
+                        newestContext = context;
+                    else
+                        context.Response.Close();
+                }
+            }
+
+            Assert(newestContext.AcceptSequence == 41,
+                "The newest saturated-queue request did not reach the receiver.");
+            newestContext.Response.Close();
+            Console.WriteLine("PASS: saturated TCP admission evicts the oldest pending socket and delivers the newest request.");
         }
         finally
         {
