@@ -68,11 +68,11 @@ internal sealed class TcpHttpListener : IDisposable
                 var client = await _tcp!.AcceptTcpClientAsync(token).ConfigureAwait(false);
                 client.NoDelay = true;
                 long sequence = Interlocked.Increment(ref _acceptedSequence);
-                if (!_acceptedClients.Writer.TryWrite(new AcceptedClient(client, sequence)))
+                if (!TryEnqueueNewestClient(new AcceptedClient(client, sequence)))
                 {
                     client.Dispose();
                     System.Diagnostics.Debug.WriteLine(
-                        $"HTTP connection rejected (queue full, client {sequence}).");
+                        $"HTTP connection rejected (queue unavailable during shutdown, client {sequence}).");
                 }
             }
         }
@@ -84,6 +84,29 @@ internal sealed class TcpHttpListener : IDisposable
             System.Diagnostics.Debug.WriteLine($"HTTP accept loop stopped: {ex.Message}");
         }
         finally { _acceptedClients.Writer.TryComplete(); }
+    }
+
+    // Preserve the newest incoming request when the pending-client queue is saturated.
+    // Only queued (not currently parsing) clients are evicted; parser workers keep their
+    // active sockets. Every evicted socket is disposed immediately to avoid leaking handles.
+    private bool TryEnqueueNewestClient(AcceptedClient newest)
+    {
+        if (_acceptedClients.Writer.TryWrite(newest))
+            return true;
+
+        if (_acceptedClients.Reader.TryRead(out var oldestPending))
+        {
+            try { oldestPending.Client.Dispose(); } catch { }
+            System.Diagnostics.Debug.WriteLine(
+                $"HTTP pending request superseded by newer client {newest.Sequence} (dropped {oldestPending.Sequence}).");
+
+            // The accept loop is the sole writer. A parser may have freed another slot
+            // concurrently, but no other producer can consume the slot we just opened.
+            return _acceptedClients.Writer.TryWrite(newest);
+        }
+
+        // A parser may have freed capacity between the initial TryWrite and TryRead.
+        return _acceptedClients.Writer.TryWrite(newest);
     }
 
     private async Task ParseWorkerAsync(CancellationToken token)
