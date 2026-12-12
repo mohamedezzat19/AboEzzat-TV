@@ -44,8 +44,8 @@ internal static class TcpAdmissionSaturationTests
             using var newestClient = new TcpClient();
             await newestClient.ConnectAsync(IPAddress.Loopback, port);
             byte[] newestRequest = Encoding.ASCII.GetBytes(
-                $"GET /?url=https%3A%2F%2Fmedia.example%2Fnewest.mp4 HTTP/1.1\\r\\n" +
-                $"Host: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n");
+                $"GET /?url=https%3A%2F%2Fmedia.example%2Fnewest.mp4 HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
             await newestClient.GetStream().WriteAsync(newestRequest);
             await WaitForAcceptedSequenceAsync(listener, 41);
 
