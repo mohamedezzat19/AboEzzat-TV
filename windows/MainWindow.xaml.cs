@@ -399,14 +399,15 @@ public partial class MainWindow : Window
                     && !IsImageUrl(firstQueueUri);
                 if (!TryBeginIncomingMediaRequest(ctx.AcceptSequence, startsQueueSession, out long requestSequence))
                     return;
-                Dispatcher.Invoke(() => ResetIncomingQueueSession(
-                    ctx.AcceptSequence, video, audio, mediaHeaders, startsQueueSession));
                 if (!string.IsNullOrWhiteSpace(video) || images.Length > 0)
                 {
-                    // Invalidate any older async player handoff as soon as the newer
-                    // video/image request is accepted, before its UI dispatch or CDN probe.
+                    // Invalidate an older PlayVideo continuation immediately after accepting
+                    // this request. Do this BEFORE waiting for the UI dispatcher; otherwise
+                    // the old 150 ms handoff can resume in the gap and re-attach the old source.
                     Interlocked.Increment(ref _playRequestVersion);
                 }
+                Dispatcher.Invoke(() => ResetIncomingQueueSession(
+                    ctx.AcceptSequence, video, audio, mediaHeaders, startsQueueSession));
                 // Do optional CDN image detection away from the FIFO HTTP parser.
                 // A newer Cast request can now pass an older slow HEAD probe.
                 _ = DispatchIncomingMediaAsync(requestSequence, video, audio, images, mediaHeaders);
