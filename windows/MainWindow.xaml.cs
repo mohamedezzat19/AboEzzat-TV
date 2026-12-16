@@ -39,7 +39,7 @@ public partial class MainWindow : Window
         });
     private CancellationTokenSource? _serverCts;
     private bool _isFullscreen;
-    private int _playRequestVersion;
+    private readonly PlaybackRequestGate _playbackRequestGate = new();
     private long _mediaRequestSequence;
     private long _latestMediaRequestSequence;
     private readonly object _mediaOperationSync = new();
@@ -404,7 +404,7 @@ public partial class MainWindow : Window
                     // Invalidate an older PlayVideo continuation immediately after accepting
                     // this request. Do this BEFORE waiting for the UI dispatcher; otherwise
                     // the old 150 ms handoff can resume in the gap and re-attach the old source.
-                    Interlocked.Increment(ref _playRequestVersion);
+                    _playbackRequestGate.Invalidate();
                 }
                 Dispatcher.Invoke(() => ResetIncomingQueueSession(
                     ctx.AcceptSequence, video, audio, mediaHeaders, startsQueueSession));
@@ -955,7 +955,7 @@ public partial class MainWindow : Window
     private void PlayAudioOnly(Uri uri, IReadOnlyDictionary<string, string>? headers = null)
     {
         ClearIncomingQueueSession();
-        Interlocked.Increment(ref _playRequestVersion);
+        _playbackRequestGate.Invalidate();
         SaveCurrentResumePosition();
         _resumeSaveTimer.Stop();
         _controlsTimer.Stop();
@@ -1176,7 +1176,7 @@ public partial class MainWindow : Window
 
     private async void PlayVideo(Uri uri, IReadOnlyDictionary<string, string>? headers = null, Uri? separateAudio = null)
     {
-        int requestVersion = Interlocked.Increment(ref _playRequestVersion);
+        int requestVersion = _playbackRequestGate.BeginRequest();
         StopAudioDeck();
         _pendingSeparateAudio = separateAudio;
         _pendingAudioHeaders = headers;
@@ -1223,7 +1223,7 @@ public partial class MainWindow : Window
         VideoPlayer.Visibility = Visibility.Visible;
         await Task.Delay(150);
         // A newer Cast request may have arrived while the old source was clearing.
-        if (requestVersion != Volatile.Read(ref _playRequestVersion)
+        if (!_playbackRequestGate.IsCurrent(requestVersion)
             || !string.Equals(_currentVideoUrl, uri.AbsoluteUri, StringComparison.OrdinalIgnoreCase))
             return;
         VideoPlayer.Source = playbackUri;
@@ -1729,7 +1729,7 @@ public partial class MainWindow : Window
     private async void ShowImage(Uri uri, IReadOnlyDictionary<string, string>? headers = null)
     {
         ClearIncomingQueueSession();
-        int imageRequestVersion = Interlocked.Increment(ref _playRequestVersion);
+        int imageRequestVersion = _playbackRequestGate.BeginRequest();
         SaveCurrentResumePosition();
         _resumeSaveTimer.Stop();
         _controlsTimer.Stop();
@@ -1770,7 +1770,7 @@ public partial class MainWindow : Window
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
             response.EnsureSuccessStatusCode();
             var bytes = await response.Content.ReadAsByteArrayAsync();
-            if (imageRequestVersion != Volatile.Read(ref _playRequestVersion)) return;
+            if (!_playbackRequestGate.IsCurrent(imageRequestVersion)) return;
             using var stream = new MemoryStream(bytes);
             var bitmap = new BitmapImage();
             bitmap.BeginInit();
@@ -1778,14 +1778,14 @@ public partial class MainWindow : Window
             bitmap.StreamSource = stream;
             bitmap.EndInit();
             bitmap.Freeze();
-            if (imageRequestVersion != Volatile.Read(ref _playRequestVersion)) return;
+            if (!_playbackRequestGate.IsCurrent(imageRequestVersion)) return;
             ReceivedImage.Source = bitmap;
             ReceivedImage.Visibility = Visibility.Visible;
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"Image load failed ({uri}): {ex}");
-            if (imageRequestVersion == Volatile.Read(ref _playRequestVersion))
+            if (_playbackRequestGate.IsCurrent(imageRequestVersion))
                 ShowHome();
         }
     }
@@ -1795,7 +1795,7 @@ public partial class MainWindow : Window
         ClearIncomingQueueSession();
         if (!acceptedOperationSequence.HasValue)
             InvalidatePendingMediaRequests();
-        Interlocked.Increment(ref _playRequestVersion);
+        _playbackRequestGate.Invalidate();
         _pendingSeparateAudio = null;
         _pendingAudioHeaders = null;
         SaveCurrentResumePosition();

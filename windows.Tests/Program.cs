@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Text;
 using AboEzzatReceiver.Windows;
 
+RunPlaybackRequestGateTests();
 await RunTcpRequestOrderingTestAsync();
 await TcpAdmissionSaturationTests.RunAsync();
 await RunBoundedPlaylistTestsAsync();
@@ -15,6 +16,36 @@ await RunRedirectToOtherLoopbackIsBlockedAsync();
 
 Console.WriteLine("All Windows receiver and MediaHeaderProxy regression checks passed.");
 
+
+static void RunPlaybackRequestGateTests()
+{
+    var gate = new PlaybackRequestGate();
+
+    int firstVideo = gate.BeginRequest();
+    int secondVideo = gate.BeginRequest();
+    Assert(!gate.IsCurrent(firstVideo),
+        "A delayed first-video continuation remained valid after a newer video was accepted.");
+    Assert(gate.IsCurrent(secondVideo),
+        "The newest video request was not current.");
+
+    // Simulate the old 150 ms UI handoff resuming after the new request.
+    Assert(!gate.IsCurrent(firstVideo),
+        "An older delayed continuation was allowed to re-attach its media source.");
+
+    gate.Invalidate();
+    Assert(!gate.IsCurrent(secondVideo),
+        "Stop/Home did not invalidate the pending current video continuation.");
+
+    int imageRequest = gate.BeginRequest();
+    int laterVideo = gate.BeginRequest();
+    Assert(!gate.IsCurrent(imageRequest),
+        "A delayed image request remained valid after a newer video request.");
+    Assert(gate.IsCurrent(laterVideo),
+        "The newest media request was not current.");
+
+    Console.WriteLine("PASS: a delayed old video continuation cannot re-attach its source after a newer request.");
+    Console.WriteLine("PASS: Stop/Home invalidates pending playback; newer media supersedes delayed image work.");
+}
 
 static async Task RunTcpRequestOrderingTestAsync()
 {
