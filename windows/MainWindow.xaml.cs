@@ -497,18 +497,25 @@ public partial class MainWindow : Window
         _resumePromptHandled = false;
         ExpandMediaForPlayback();
         ReceivedImage.Visibility = Visibility.Collapsed;
+        // Fully detach the previous source before assigning the new request.
+        // MediaOpened is the single place that starts playback after the new source is ready.
         VideoPlayer.Stop();
         VideoPlayer.Source = null;
+        VideoPlayer.Visibility = Visibility.Collapsed;
         WelcomePanel.Visibility = Visibility.Collapsed;
-        VideoPlayer.Visibility = Visibility.Visible;
-        await Task.Delay(150);
-        // Discard this delayed start if a newer Cast request has arrived.
+        PlayPauseButton.Content = "إيقاف مؤقت";
+
+        // Let WPF process the source reset before attaching the next URI.
+        await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Render);
+        await Task.Delay(200);
+
+        // A newer Cast request always wins; stale delayed requests are discarded.
         if (requestVersion != _playRequestVersion
             || !string.Equals(_currentVideoUrl, uri.AbsoluteUri, StringComparison.OrdinalIgnoreCase))
             return;
+
         VideoPlayer.Source = uri;
-        VideoPlayer.Position = TimeSpan.Zero;
-        VideoPlayer.Play();
+        VideoPlayer.Visibility = Visibility.Visible;
     }
 
     private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
