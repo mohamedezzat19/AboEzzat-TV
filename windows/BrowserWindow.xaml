@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
         Title="متصفح AboEzzat" Width="1180" Height="760" MinWidth="760" MinHeight="500"
-        WindowStartupLocation="CenterOwner" Background="#080F2B" Foreground="#E8E9F5"
+        WindowStartupLocation="CenterOwner" WindowState="Maximized" Background="#080F2B" Foreground="#E8E9F5"
         FlowDirection="RightToLeft">
     <Grid>
         <Grid.RowDefinitions>
