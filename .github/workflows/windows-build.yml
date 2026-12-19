@@ -1,0 +1,41 @@
+name: Windows Receiver Build
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Restore
+        run: dotnet restore windows/AboEzzatReceiver.Windows.csproj
+
+      - name: Build Release
+        run: dotnet build windows/AboEzzatReceiver.Windows.csproj --configuration Release --no-restore
+
+      - name: Publish self-contained Windows x64
+        run: dotnet publish windows/AboEzzatReceiver.Windows.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true --output artifacts/windows
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: AboEzzat-Receiver-Windows-x64
+          path: artifacts/windows/**
+          if-no-files-found: error
+          retention-days: 14
