@@ -5,7 +5,9 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using System.Windows.Threading;
 using System.Windows;
 using System.Windows.Media;
@@ -18,11 +20,42 @@ public partial class MainWindow : Window
     private const int ReceiverPort = 8081;
     private const int DiscoveryPort = 37020;
     private const string DiscoveryGroup = "239.255.42.99";
-    private HttpListener? _listener;
+    private readonly VlcAudioPlayback AudioPlayer;
+    private readonly MediaHeaderProxy _mediaHeaderProxy = new();
+    private MediaHeaderProxy.Session? _videoProxySession;
+    private MediaHeaderProxy.Session? _audioProxySession;
+    private IReadOnlyDictionary<string, string>? _imagePlaylistHeaders;
+    private TcpHttpListener? _listener;
+    // TcpHttpListener parses accepted sockets concurrently. Parsed requests are serialized
+    // here, and each context carries its original accept sequence to reject stale operations.
+    private const int IncomingRequestQueueCapacity = 32;
+    private readonly Channel<TcpHttpListenerContext> _incomingRequests = Channel.CreateBounded<TcpHttpListenerContext>(
+        new BoundedChannelOptions(IncomingRequestQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.Wait,
+            SingleReader = true,
+            SingleWriter = true,
+            AllowSynchronousContinuations = false
+        });
     private CancellationTokenSource? _serverCts;
-    private UdpClient? _discoveryClient;
     private bool _isFullscreen;
-    private int _playRequestVersion;
+    private readonly PlaybackRequestGate _playbackRequestGate = new();
+    private long _mediaRequestSequence;
+    private long _latestMediaRequestSequence;
+    private readonly object _mediaOperationSync = new();
+    private readonly MediaRequestOrderGate _mediaOperationOrder = new();
+    private sealed record IncomingQueueItem(long AcceptSequence, string VideoUrl, string? AudioUrl,
+        IReadOnlyDictionary<string, string> Headers);
+    private sealed record PendingIncomingQueueItem(long AcceptSequence, string VideoUrl);
+    private const int MaxIncomingQueueItems = 100;
+    private readonly List<IncomingQueueItem> _incomingQueue = new();
+    private readonly List<PendingIncomingQueueItem> _pendingIncomingQueue = new();
+    private int _incomingQueueIndex = -1;
+    private int _incomingQueueItemCount;
+    private long _incomingQueueSessionStartSequence;
+    private long _incomingQueueSessionInvalidationSequence;
+    private bool _incomingQueueSessionActive;
+    private bool _hasProcessedMediaOperation;
     private WindowState _savedWindowState = WindowState.Maximized;
     private readonly DispatcherTimer _imageSlideshowTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly List<Uri> _imagePlaylist = new();
@@ -36,6 +69,13 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _resumeSaveTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly Dictionary<string, double> _resumePositions = new(StringComparer.OrdinalIgnoreCase);
     private string? _currentVideoUrl;
+    private Uri? _currentSeparateAudioUri;
+    private IReadOnlyDictionary<string, string>? _currentMediaHeaders;
+    private bool _isPaused;
+    private enum RepeatMode { Off, One, Playlist }
+    private RepeatMode _repeatMode = RepeatMode.Off;
+    private Uri? _pendingSeparateAudio;
+    private IReadOnlyDictionary<string, string>? _pendingAudioHeaders;
     private bool _resumePromptHandled;
     private string ResumeFile => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AboEzzatTV", "resume-positions.json");
     private List<(TimeSpan Start, TimeSpan End, string Text)> _subtitleLines = new();
@@ -46,6 +86,9 @@ public partial class MainWindow : Window
 
     private sealed record HistoryEntry(string Title, string Url, DateTime PlayedAt);
     private readonly List<HistoryEntry> _history = new();
+    private int _historyNavigationIndex;
+    private bool _navigatingHistory;
+    private BrowserWindow? _browserWindow;
     private string HistoryFile => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "AboEzzatTV", "playback-history.json");
@@ -53,17 +96,94 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        AudioPlayer = new VlcAudioPlayback();
+        VideoPlayer.OverlayContent = VideoOverlayLayer;
         LoadHistory();
         LoadResumePositions();
         RefreshHistoryList();
         IpText.Text = $"{GetLocalIPv4()}:{ReceiverPort}";
-        Loaded += async (_, _) => await StartServerAsync();
+        Loaded += async (_, _) =>
+        {
+            await StartServerAsync();
+            _ = LoadWelcomeAssetsAsync();
+        };
         _subtitleTimer.Tick += (_, _) => UpdateSubtitleOverlay();
         _controlsTimer.Tick += (_, _) => UpdatePlaybackControls();
         _controlsHideTimer.Tick += (_, _) => HidePlaybackControlsIfNeeded();
         _resumeSaveTimer.Tick += (_, _) => SaveCurrentResumePosition();
         _imageSlideshowTimer.Tick += (_, _) => AdvanceImage(1);
-        Closed += (_, _) => { SaveCurrentResumePosition(); SaveResumePositions(); StopServer(); };
+        Closed += (_, _) => { SaveCurrentResumePosition(); SaveResumePositions(); StopServer(); StopAudioDeck(); AudioPlayer.Dispose(); VideoPlayer.Dispose(); };
+    }
+
+    private const string AndroidWelcomeBackgroundUrl =
+        "https://raw.githubusercontent.com/mohamedezzat19/AboEzzat-Receiver/main/app/src/main/res/drawable/welcome_background.png";
+    private const string AndroidAppIconUrl =
+        "https://raw.githubusercontent.com/mohamedezzat19/AboEzzat-Receiver/main/app/src/main/res/drawable/app_icon.png";
+
+    // Download the original Android artwork once, then keep a local cache so the
+    // Windows home screen still looks correct when the PC is offline.
+    private async Task LoadWelcomeAssetsAsync()
+    {
+        try
+        {
+            var backgroundTask = LoadCachedImageAsync(AndroidWelcomeBackgroundUrl, "welcome_background.png");
+            var iconTask = LoadCachedImageAsync(AndroidAppIconUrl, "app_icon.png");
+            await Task.WhenAll(backgroundTask, iconTask);
+
+            if (backgroundTask.Result is not null)
+                WelcomeBackgroundImage.Source = backgroundTask.Result;
+            if (iconTask.Result is not null)
+                HomeBrandIconImage.Fill = new ImageBrush(iconTask.Result) { Stretch = Stretch.UniformToFill };
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Welcome artwork load failed; using built-in fallback: {ex.Message}");
+        }
+    }
+
+    private static async Task<BitmapImage?> LoadCachedImageAsync(string url, string fileName)
+    {
+        string folder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "AboEzzatTV", "assets");
+        Directory.CreateDirectory(folder);
+        string path = Path.Combine(folder, fileName);
+
+        if (File.Exists(path))
+        {
+            try { return DecodeBitmap(path); }
+            catch
+            {
+                try { File.Delete(path); } catch { }
+            }
+        }
+
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("AboEzzat-TV/1.0");
+            byte[] bytes = await http.GetByteArrayAsync(url);
+            if (bytes.Length < 1024) return null;
+            await File.WriteAllBytesAsync(path, bytes);
+            return DecodeBitmap(path);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Could not cache artwork {fileName}: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static BitmapImage DecodeBitmap(string path)
+    {
+        using var stream = File.OpenRead(path);
+        var bitmap = new BitmapImage();
+        bitmap.BeginInit();
+        bitmap.CacheOption = BitmapCacheOption.OnLoad;
+        bitmap.StreamSource = stream;
+        bitmap.EndInit();
+        bitmap.Freeze();
+        return bitmap;
     }
 
     private static string GetLocalIPv4()
@@ -82,15 +202,22 @@ public partial class MainWindow : Window
         try
         {
             _serverCts = new CancellationTokenSource();
-            _listener = new HttpListener();
+            _listener = new TcpHttpListener();
+            // This project uses its own TcpListener-based HTTP server (TcpHttpListener.cs).
+            // It binds directly to TCP 8081 and does not use Windows HTTP.sys or URLACL reservations.
             _listener.Prefixes.Add($"http://+:{ReceiverPort}/");
             _listener.Start();
+            ReceiverStatusText.Text = "● الاستقبال يعمل — جاهز للاستقبال";
+            ReceiverStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 222, 151));
             _ = Task.Run(() => ListenLoopAsync(_serverCts.Token));
+            _ = Task.Run(() => ProcessIncomingRequestsAsync(_serverCts.Token));
             _ = Task.Run(() => DiscoveryLoopAsync(_serverCts.Token));
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"تعذّر تشغيل منفذ {ReceiverPort}. قد يكون مستخدمًا أو يحتاج صلاحية.\n{ex.Message}",
+            ReceiverStatusText.Text = "● تعذّر تشغيل خدمة الاستقبال";
+            ReceiverStatusText.Foreground = Brushes.OrangeRed;
+            MessageBox.Show($"تعذّر تشغيل منفذ {ReceiverPort}. تأكد أن المنفذ غير مستخدم وأن جدار حماية Windows يسمح بالاتصال على الشبكة الخاصة.\n{ex.Message}",
                 "AboEzzat Receiver", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
@@ -99,21 +226,64 @@ public partial class MainWindow : Window
     {
         while (!token.IsCancellationRequested && _listener?.IsListening == true)
         {
-            HttpListenerContext ctx;
+            TcpHttpListenerContext ctx;
             try { ctx = await _listener.GetContextAsync(); }
-            catch when (token.IsCancellationRequested) { break; }
-            catch { break; }
-            _ = Task.Run(() => HandleHttpRequestAsync(ctx));
+            catch (Exception ex)
+            {
+                if (token.IsCancellationRequested || _listener?.IsListening != true) break;
+                // A malformed/disconnected client must not permanently stop the receiver.
+                System.Diagnostics.Debug.WriteLine($"HTTP accept error; receiver remains active: {ex.Message}");
+                continue;
+            }
+
+            try
+            {
+                // Apply backpressure instead of allowing parsed HTTP contexts to grow
+                // without bound while the serialized request handler is busy.
+                await _incomingRequests.Writer.WriteAsync(ctx, token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                try { ctx.Response.Close(); } catch { }
+                break;
+            }
+            catch (ChannelClosedException)
+            {
+                try { ctx.Response.Close(); } catch { }
+                break;
+            }
+        }
+        _incomingRequests.Writer.TryComplete();
+    }
+
+    private async Task ProcessIncomingRequestsAsync(CancellationToken token)
+    {
+        try
+        {
+            // Parsing may finish out of order. Handle each completed request serially;
+            // AcceptSequence keeps media and stop/history operations in original socket order.
+            await foreach (var ctx in _incomingRequests.Reader.ReadAllAsync(token))
+                await HandleHttpRequestAsync(ctx);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally
+        {
+            // Requests still buffered during shutdown must release their sockets.
+            while (_incomingRequests.Reader.TryRead(out var pending))
+            {
+                try { pending.Response.Close(); } catch { }
+            }
         }
     }
 
     // Compatible with Android Receiver's HTTP contract:
     // POST /play {"url":"...","audio":"...","headers":{...}}
     // GET /?url=... or /?video=...&audio=...; command=ping/status.
-    private async Task HandleHttpRequestAsync(HttpListenerContext ctx)
+    private async Task HandleHttpRequestAsync(TcpHttpListenerContext ctx)
     {
-        string? mediaUrl = null, audioUrl = null, command = null;
+        string? mediaUrl = null, audioUrl = null, command = null, queuedMediaUrl = null;
         List<string> imageUrls = new();
+        var mediaHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             var request = ctx.Request;
@@ -126,6 +296,18 @@ public partial class MainWindow : Window
                 var root = json.RootElement;
                 if (root.TryGetProperty("url", out var u)) mediaUrl = u.GetString();
                 if (root.TryGetProperty("audio", out var a)) audioUrl = a.GetString();
+                if (root.TryGetProperty("command", out var jsonCommand))
+                    command = jsonCommand.GetString()?.Trim().ToLowerInvariant();
+                if (root.TryGetProperty("headers", out var h) && h.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var header in h.EnumerateObject())
+                    {
+                        if (header.Value.ValueKind != JsonValueKind.String) continue;
+                        var headerValue = header.Value.GetString();
+                        if (!string.IsNullOrWhiteSpace(headerValue) && !headerValue.Contains('\r') && !headerValue.Contains('\n'))
+                            mediaHeaders[header.Name] = headerValue;
+                    }
+                }
                 if (root.TryGetProperty("images", out var images) && images.ValueKind == JsonValueKind.Array)
                     imageUrls.AddRange(images.EnumerateArray()
                         .Where(x => x.ValueKind == JsonValueKind.String)
@@ -135,18 +317,31 @@ public partial class MainWindow : Window
             else
             {
                 var q = request.QueryString;
+                queuedMediaUrl = q["queue"];
                 mediaUrl = q["url"] ?? q["video"];
                 audioUrl = q["audio"];
-                command = q["command"];
-                if (!string.IsNullOrWhiteSpace(q["images"]))
-                    imageUrls.AddRange(q["images"].Split('|').Where(IsHttpUrl));
+                command = q["command"]?.Trim().ToLowerInvariant();
+                string? imagesQuery = q["images"];
+                if (!string.IsNullOrWhiteSpace(imagesQuery))
+                    imageUrls.AddRange(imagesQuery.Split('|').Where(IsHttpUrl));
             }
 
             bool valid = (string.IsNullOrWhiteSpace(mediaUrl) || IsHttpUrl(mediaUrl))
                 && (string.IsNullOrWhiteSpace(audioUrl) || IsHttpUrl(audioUrl));
             bool imagesValid = imageUrls.All(IsHttpUrl);
-            bool accepted = command is "ping" or "status" || valid && imagesValid
-                && (!string.IsNullOrWhiteSpace(mediaUrl) || !string.IsNullOrWhiteSpace(audioUrl) || imageUrls.Count > 0);
+            bool isStatusCommand = command is "ping" or "status";
+            bool isRemoteCommand = IsSupportedRemoteCommand(command);
+            bool hasCommand = !string.IsNullOrWhiteSpace(command);
+            bool isQueueRequest = !string.IsNullOrWhiteSpace(queuedMediaUrl);
+            bool queueValid = !isQueueRequest || (IsHttpUrl(queuedMediaUrl)
+                && Uri.TryCreate(queuedMediaUrl, UriKind.Absolute, out var queuedUri)
+                && !IsImageUrl(queuedUri));
+            bool appendQueueNow = false;
+            bool queueAccepted = isQueueRequest && !hasCommand && queueValid
+                && TryAcceptIncomingQueueRequest(ctx.AcceptSequence, queuedMediaUrl!, out appendQueueNow);
+            bool accepted = isStatusCommand || isRemoteCommand || queueAccepted
+                || (!isQueueRequest && !hasCommand && valid && imagesValid
+                    && (!string.IsNullOrWhiteSpace(mediaUrl) || !string.IsNullOrWhiteSpace(audioUrl) || imageUrls.Count > 0));
 
             string responseText = accepted ? "OK" : "Invalid or unsupported request";
             string contentType = "text/plain; charset=utf-8";
@@ -161,19 +356,61 @@ public partial class MainWindow : Window
             var responseBytes = Encoding.UTF8.GetBytes(responseText);
             ctx.Response.ContentLength64 = responseBytes.Length;
             await ctx.Response.OutputStream.WriteAsync(responseBytes);
+            // The custom TCP listener transmits the buffered response on Close().
+            // Acknowledge Cast before any optional CDN image probe so the sender does not time out.
+            ctx.Response.Close();
 
             if (command is "ping" or "status") return;
-            if (accepted && (!string.IsNullOrWhiteSpace(mediaUrl)
+            if (isRemoteCommand)
+            {
+                long? acceptedOperationSequence = null;
+                // These commands replace or cancel the current media operation. Ignore
+                // a delayed parse if a newer media/stop operation was accepted meanwhile.
+                if (command is "stop" or "prev" or "previous" or "next")
+                {
+                    if (!TryBeginIncomingInvalidatingCommand(ctx.AcceptSequence, command!)) return;
+                    acceptedOperationSequence = ctx.AcceptSequence;
+                }
+
+                Dispatcher.Invoke(() =>
+                {
+                    if (acceptedOperationSequence.HasValue
+                        && !IsCurrentMediaOperation(acceptedOperationSequence.Value))
+                        return;
+                    HandleRemoteCommand(command!, acceptedOperationSequence);
+                });
+                return;
+            }
+            if (isQueueRequest)
+            {
+                if (queueAccepted && appendQueueNow)
+                    Dispatcher.Invoke(() => AppendIncomingQueueItem(ctx.AcceptSequence, queuedMediaUrl!));
+                return;
+            }
+            if (accepted && !isQueueRequest && (!string.IsNullOrWhiteSpace(mediaUrl)
                 || !string.IsNullOrWhiteSpace(audioUrl) || imageUrls.Count > 0))
             {
                 var video = mediaUrl;
                 var audio = audioUrl;
                 var images = imageUrls.ToArray();
-                Dispatcher.Invoke(() =>
+                bool startsQueueSession = images.Length == 0
+                    && !string.IsNullOrWhiteSpace(video) && IsHttpUrl(video)
+                    && Uri.TryCreate(video, UriKind.Absolute, out var firstQueueUri)
+                    && !IsImageUrl(firstQueueUri);
+                if (!TryBeginIncomingMediaRequest(ctx.AcceptSequence, startsQueueSession, out long requestSequence))
+                    return;
+                if (!string.IsNullOrWhiteSpace(video) || images.Length > 0)
                 {
-                    if (images.Length > 0) StartImagePlaylist(images);
-                    else ReceiveMedia(video, audio);
-                });
+                    // Invalidate an older PlayVideo continuation immediately after accepting
+                    // this request. Do this BEFORE waiting for the UI dispatcher; otherwise
+                    // the old 150 ms handoff can resume in the gap and re-attach the old source.
+                    _playbackRequestGate.Invalidate();
+                }
+                Dispatcher.Invoke(() => ResetIncomingQueueSession(
+                    ctx.AcceptSequence, video, audio, mediaHeaders, startsQueueSession));
+                // Do optional CDN image detection away from the FIFO HTTP parser.
+                // A newer Cast request can now pass an older slow HEAD probe.
+                _ = DispatchIncomingMediaAsync(requestSequence, video, audio, images, mediaHeaders);
             }
         }
         catch (Exception ex)
@@ -191,11 +428,379 @@ public partial class MainWindow : Window
         finally { try { ctx.Response.Close(); } catch { } }
     }
 
+    private static bool RequiresHeaderProxy(IReadOnlyDictionary<string, string>? headers)
+    {
+        if (headers is null || headers.Count == 0) return false;
+        return headers.Keys.Any(name =>
+            !name.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)
+            && !name.Equals("Referer", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool TryGetRequestHeader(
+        IReadOnlyDictionary<string, string>? headers, string name, out string value)
+    {
+        if (headers is not null)
+        {
+            foreach (var pair in headers)
+            {
+                if (string.Equals(pair.Key, name, StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(pair.Value))
+                {
+                    value = pair.Value;
+                    return true;
+                }
+            }
+        }
+        value = string.Empty;
+        return false;
+    }
+
     private static bool IsHttpUrl(string? value) =>
         Uri.TryCreate(value, UriKind.Absolute, out var uri)
         && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
 
-    private void ReceiveMedia(string? videoUrl, string? audioUrl)
+    private bool TryBeginIncomingMediaRequest(long acceptedSequence, bool startsQueueSession, out long requestSequence)
+    {
+        lock (_mediaOperationSync)
+        {
+            if (!_mediaOperationOrder.TryAdvance(acceptedSequence))
+            {
+                requestSequence = 0;
+                return false;
+            }
+
+            _hasProcessedMediaOperation = true;
+            _incomingQueueSessionActive = startsQueueSession;
+            _incomingQueueSessionStartSequence = acceptedSequence;
+            _incomingQueueSessionInvalidationSequence = acceptedSequence;
+            if (!startsQueueSession)
+            {
+                _pendingIncomingQueue.Clear();
+                _incomingQueueItemCount = 0;
+            }
+            requestSequence = Interlocked.Increment(ref _mediaRequestSequence);
+            Interlocked.Exchange(ref _latestMediaRequestSequence, requestSequence);
+            return true;
+        }
+    }
+
+    // Queue clients can finish parsing before the first /play request. Buffer those
+    // items until the first media request establishes a session, then sort by accept order.
+    private bool TryAcceptIncomingQueueRequest(long acceptedSequence, string videoUrl, out bool appendNow)
+    {
+        lock (_mediaOperationSync)
+        {
+            appendNow = false;
+            if (_incomingQueueSessionActive)
+            {
+                if (acceptedSequence <= _incomingQueueSessionStartSequence
+                    || acceptedSequence <= _incomingQueueSessionInvalidationSequence
+                    || _incomingQueueItemCount >= MaxIncomingQueueItems)
+                    return false;
+                _incomingQueueItemCount++;
+                appendNow = true;
+                return true;
+            }
+
+            if (acceptedSequence <= _mediaOperationOrder.LatestSequence
+                || _hasProcessedMediaOperation
+                || _pendingIncomingQueue.Count >= MaxIncomingQueueItems - 1)
+                return false;
+
+            _pendingIncomingQueue.Add(new PendingIncomingQueueItem(acceptedSequence, videoUrl));
+            _incomingQueueItemCount++;
+            return true;
+        }
+    }
+
+    private void ResetIncomingQueueSession(
+        long acceptedSequence, string? videoUrl, string? audioUrl,
+        IReadOnlyDictionary<string, string> headers, bool startsQueueSession)
+    {
+        List<PendingIncomingQueueItem> pending;
+        lock (_mediaOperationSync)
+        {
+            if (!_mediaOperationOrder.IsCurrent(acceptedSequence)
+                || _incomingQueueSessionActive != startsQueueSession)
+                return;
+
+            _incomingQueue.Clear();
+            _incomingQueueIndex = -1;
+            if (!startsQueueSession || string.IsNullOrWhiteSpace(videoUrl))
+            {
+                _pendingIncomingQueue.Clear();
+                _incomingQueueItemCount = 0;
+                return;
+            }
+
+            pending = _pendingIncomingQueue
+                .Where(x => x.AcceptSequence > acceptedSequence)
+                .OrderBy(x => x.AcceptSequence)
+                .ToList();
+            _pendingIncomingQueue.Clear();
+            _incomingQueueItemCount = 1 + pending.Count;
+        }
+
+        var headerCopy = headers.ToDictionary(
+            x => x.Key, x => x.Value, StringComparer.OrdinalIgnoreCase);
+        _incomingQueue.Add(new IncomingQueueItem(acceptedSequence, videoUrl, audioUrl, headerCopy));
+        foreach (var item in pending)
+            _incomingQueue.Add(new IncomingQueueItem(
+                item.AcceptSequence, item.VideoUrl, null,
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)));
+        _incomingQueueIndex = 0;
+    }
+
+    private void AppendIncomingQueueItem(long acceptedSequence, string videoUrl)
+    {
+        lock (_mediaOperationSync)
+        {
+            if (!_incomingQueueSessionActive
+                || acceptedSequence <= _incomingQueueSessionStartSequence
+                || acceptedSequence <= _incomingQueueSessionInvalidationSequence)
+                return;
+        }
+
+        var item = new IncomingQueueItem(
+            acceptedSequence, videoUrl, null,
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+        int insertAt = _incomingQueue.FindIndex(x => x.AcceptSequence > acceptedSequence);
+        if (insertAt < 0)
+            _incomingQueue.Add(item);
+        else
+        {
+            _incomingQueue.Insert(insertAt, item);
+            if (_incomingQueueIndex >= insertAt) _incomingQueueIndex++;
+        }
+    }
+
+    private void ClearIncomingQueueSession()
+    {
+        lock (_mediaOperationSync)
+        {
+            _incomingQueueSessionActive = false;
+            _hasProcessedMediaOperation = true;
+            _incomingQueueSessionInvalidationSequence = Math.Max(
+                _incomingQueueSessionInvalidationSequence, _listener?.LastAcceptedSequence ?? 0);
+            _incomingQueueItemCount = 0;
+            _pendingIncomingQueue.Clear();
+        }
+        _incomingQueue.Clear();
+        _incomingQueueIndex = -1;
+    }
+
+    private bool PlayIncomingQueueRelative(int direction)
+    {
+        if (!_incomingQueueSessionActive || _incomingQueueIndex < 0)
+            return false;
+        return PlayIncomingQueueAt(_incomingQueueIndex + direction);
+    }
+
+    private bool PlayIncomingQueueAt(int target)
+    {
+        if (!_incomingQueueSessionActive || target < 0 || target >= _incomingQueue.Count)
+            return false;
+
+        _incomingQueueIndex = target;
+        var item = _incomingQueue[target];
+        ReceiveMedia(item.VideoUrl, item.AudioUrl, item.Headers);
+        return true;
+    }
+
+    private bool ReplayCurrentVideo()
+    {
+        if (_incomingQueueSessionActive && _incomingQueueIndex >= 0
+            && _incomingQueueIndex < _incomingQueue.Count)
+        {
+            var item = _incomingQueue[_incomingQueueIndex];
+            ReceiveMedia(item.VideoUrl, item.AudioUrl, item.Headers);
+            return true;
+        }
+
+        if (!IsHttpUrl(_currentVideoUrl)) return false;
+        ReceiveMedia(_currentVideoUrl, _currentSeparateAudioUri?.AbsoluteUri, _currentMediaHeaders);
+        return true;
+    }
+
+    private bool TryBeginIncomingInvalidatingCommand(long acceptedSequence, string command)
+    {
+        lock (_mediaOperationSync)
+        {
+            if (!_mediaOperationOrder.TryAdvance(acceptedSequence))
+                return false;
+
+            _hasProcessedMediaOperation = true;
+            if (command is not ("prev" or "previous" or "next") || !_incomingQueueSessionActive)
+            {
+                _incomingQueueSessionActive = false;
+                _incomingQueueSessionInvalidationSequence = acceptedSequence;
+                _incomingQueueItemCount = 0;
+                _pendingIncomingQueue.Clear();
+            }
+            long sequence = Interlocked.Increment(ref _mediaRequestSequence);
+            Interlocked.Exchange(ref _latestMediaRequestSequence, sequence);
+            return true;
+        }
+    }
+
+    private bool IsCurrentMediaOperation(long acceptedSequence)
+    {
+        lock (_mediaOperationSync)
+            return _mediaOperationOrder.IsCurrent(acceptedSequence);
+    }
+
+    private void InvalidatePendingMediaRequests()
+    {
+        ClearIncomingQueueSession();
+        lock (_mediaOperationSync)
+        {
+            // A local Stop/Home action cancels every request accepted before the click,
+            // while requests accepted afterward remain eligible to play.
+            long acceptedSequence = _listener?.LastAcceptedSequence ?? 0;
+            _mediaOperationOrder.AdvanceTo(acceptedSequence);
+            _incomingQueueSessionActive = false;
+            _hasProcessedMediaOperation = true;
+            _incomingQueueSessionInvalidationSequence = acceptedSequence;
+            _incomingQueueItemCount = 0;
+            _pendingIncomingQueue.Clear();
+
+            long sequence = Interlocked.Increment(ref _mediaRequestSequence);
+            Interlocked.Exchange(ref _latestMediaRequestSequence, sequence);
+        }
+    }
+
+    private async Task DispatchIncomingMediaAsync(
+        long requestSequence, string? video, string? audio, string[] images,
+        IReadOnlyDictionary<string, string> headers)
+    {
+        try
+        {
+            if (requestSequence != Interlocked.Read(ref _latestMediaRequestSequence)) return;
+
+            if (images.Length == 0 && !string.IsNullOrWhiteSpace(video)
+                && ShouldProbeRemoteImage(video) && await IsRemoteImageAsync(video, headers))
+                images = new[] { video };
+
+            if (requestSequence != Interlocked.Read(ref _latestMediaRequestSequence)) return;
+
+            await Dispatcher.InvokeAsync(() =>
+            {
+                // Recheck on the UI thread: a newer request may have arrived
+                // after the network probe completed but before this callback ran.
+                if (requestSequence != Interlocked.Read(ref _latestMediaRequestSequence)) return;
+                if (images.Length > 0) StartImagePlaylist(images, headers);
+                else ReceiveMedia(video, audio, headers);
+            });
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Media dispatch {requestSequence} failed: {ex}");
+        }
+    }
+
+    private static bool IsSupportedRemoteCommand(string? command) => command is
+        "stop" or "play_pause" or "rw" or "ff" or "prev" or "previous" or "next"
+        or "volume_up" or "volume_down" or "mute";
+
+    private void HandleRemoteCommand(string command, long? acceptedOperationSequence = null)
+    {
+        switch (command)
+        {
+            case "stop":
+                ShowHome(acceptedOperationSequence);
+                break;
+            case "play_pause":
+                PlayPause_Click(this, new RoutedEventArgs());
+                break;
+            case "rw":
+                if (VideoPlayer.Source != null && VideoPlayer.Visibility == Visibility.Visible)
+                    Back10_Click(this, new RoutedEventArgs());
+                else if (AudioPlayer.HasSource)
+                    AudioPlayer.Seek(TimeSpan.FromSeconds(Math.Max(0, AudioPlayer.Position.TotalSeconds - 10)));
+                break;
+            case "ff":
+                if (VideoPlayer.Source != null && VideoPlayer.Visibility == Visibility.Visible)
+                    Forward10_Click(this, new RoutedEventArgs());
+                else if (AudioPlayer.HasSource)
+                    AudioPlayer.Seek(AudioPlayer.Position + TimeSpan.FromSeconds(10));
+                break;
+            case "prev":
+            case "previous": // Keep the descriptive alias for older/custom senders.
+                if (_imagePlaylist.Count > 0) AdvanceImage(-1);
+                else if (!PlayIncomingQueueRelative(-1)) NavigateHistory(1, acceptedOperationSequence);
+                break;
+            case "next":
+                if (_imagePlaylist.Count > 0) AdvanceImage(1);
+                else if (!PlayIncomingQueueRelative(1)) NavigateHistory(-1, acceptedOperationSequence);
+                break;
+            case "volume_up":
+                VolumeSlider.Value = Math.Min(1, VolumeSlider.Value + 0.05);
+                break;
+            case "volume_down":
+                VolumeSlider.Value = Math.Max(0, VolumeSlider.Value - 0.05);
+                break;
+            case "mute":
+                Mute_Click(this, new RoutedEventArgs());
+                break;
+        }
+    }
+
+    private void NavigateHistory(int direction, long? acceptedOperationSequence = null)
+    {
+        if (_history.Count == 0) return;
+        int target = _historyNavigationIndex + direction;
+        if (target < 0 || target >= _history.Count) return;
+        ClearIncomingQueueSession();
+        _historyNavigationIndex = target;
+        _navigatingHistory = true;
+        if (!acceptedOperationSequence.HasValue)
+            InvalidatePendingMediaRequests();
+        ReceiveMedia(_history[target].Url, null);
+    }
+
+    private static bool ShouldProbeRemoteImage(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || IsImageUrl(uri)) return false;
+        string extension = Path.GetExtension(uri.AbsolutePath).ToLowerInvariant();
+        string[] knownMediaExtensions =
+        {
+            ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".flv",
+            ".m3u8", ".mpd", ".ts", ".m4s", ".mp3", ".m4a", ".aac", ".ogg",
+            ".opus", ".wav", ".flac"
+        };
+        return !knownMediaExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase);
+    }
+
+    private async Task<bool> IsRemoteImageAsync(
+        string url, IReadOnlyDictionary<string, string>? headers = null)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var sourceUri) || !IsHttpUrl(url))
+            return false;
+        try
+        {
+            using var proxySession = RequiresHeaderProxy(headers)
+                ? _mediaHeaderProxy.CreateSession(sourceUri, headers) : null;
+            Uri probeUri = proxySession?.GetProxyUri(sourceUri) ?? sourceUri;
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
+            using var request = new HttpRequestMessage(HttpMethod.Head, probeUri);
+            if (proxySession is null)
+            {
+                request.Headers.TryAddWithoutValidation("User-Agent",
+                    TryGetRequestHeader(headers, "User-Agent", out var userAgent)
+                        ? userAgent : "AboEzzat-TV/1.0");
+                request.Headers.TryAddWithoutValidation("Accept",
+                    TryGetRequestHeader(headers, "Accept", out var accept) ? accept : "*/*");
+                if (TryGetRequestHeader(headers, "Referer", out var referer))
+                    request.Headers.TryAddWithoutValidation("Referer", referer);
+            }
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            return response.IsSuccessStatusCode
+                && response.Content.Headers.ContentType?.MediaType?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) == true;
+        }
+        catch { return false; }
+    }
+
+    private void ReceiveMedia(string? videoUrl, string? audioUrl, IReadOnlyDictionary<string, string>? headers = null)
     {
         if (!string.IsNullOrWhiteSpace(videoUrl) && IsHttpUrl(videoUrl) && !IsImageUrl(new Uri(videoUrl))) AddHistory(videoUrl);
         // Cast may send video and audio as two independent URLs.
@@ -209,31 +814,53 @@ public partial class MainWindow : Window
                 _imageIndex = 0;
                 _imageSlideshowEnabled = false;
                 StopAudioDeck();
-                ShowImage(videoUri);
+                ShowImage(videoUri, headers);
                 UpdateImageControls();
             }
             else
             {
-                PlayVideo(videoUri);
                 if (!string.IsNullOrWhiteSpace(audioUrl) && IsHttpUrl(audioUrl)
                     && Uri.TryCreate(audioUrl, UriKind.Absolute, out var audioUri))
-                    PlaySeparateAudio(audioUri);
-                else StopAudioDeck();
+                    PlayVideo(videoUri, headers, audioUri);
+                else
+                {
+                    StopAudioDeck();
+                    PlayVideo(videoUri, headers);
+                }
             }
         }
         else if (!string.IsNullOrWhiteSpace(audioUrl) && IsHttpUrl(audioUrl)
             && Uri.TryCreate(audioUrl, UriKind.Absolute, out var audioOnlyUri))
         {
-            PlayAudioOnly(audioOnlyUri);
+            // Cast can deliver the audio companion after the video request.
+            if (!string.IsNullOrWhiteSpace(_currentVideoUrl) && VideoPlayer.Visibility == Visibility.Visible)
+            {
+                _pendingSeparateAudio = audioOnlyUri;
+                _pendingAudioHeaders = headers;
+                _currentSeparateAudioUri = audioOnlyUri;
+                if (_resumePromptHandled && VideoPlayer.Source != null)
+                {
+                    _pendingSeparateAudio = null;
+                    _pendingAudioHeaders = null;
+                    PlaySeparateAudio(audioOnlyUri, headers, VideoPlayer.Position);
+                }
+            }
+            else PlayAudioOnly(audioOnlyUri, headers);
         }
     }
 
     private void AddHistory(string url)
     {
+        if (_navigatingHistory)
+        {
+            _navigatingHistory = false;
+            return;
+        }
         string title = GuessSubtitleTitle(new Uri(url));
         if (string.IsNullOrWhiteSpace(title)) title = url;
         _history.RemoveAll(x => string.Equals(x.Url, url, StringComparison.OrdinalIgnoreCase));
         _history.Insert(0, new HistoryEntry(title, url, DateTime.Now));
+        _historyNavigationIndex = 0;
         if (_history.Count > 50) _history.RemoveRange(50, _history.Count - 50);
         SaveHistory();
         RefreshHistoryList();
@@ -267,6 +894,15 @@ public partial class MainWindow : Window
         HistoryList.ItemsSource = _history.Select(x => $"{x.Title}  •  {x.PlayedAt:MM/dd HH:mm}").ToList();
     }
 
+    private void HistoryToggle_Click(object sender, RoutedEventArgs e)
+    {
+        bool showHistory = HistoryList.Visibility != Visibility.Visible;
+        HistoryList.Visibility = showHistory ? Visibility.Visible : Visibility.Collapsed;
+        HistoryList.Height = showHistory ? 190 : 0;
+        HistoryToggleButton.Content = showHistory ? "إخفاء سجل المشاهدة" : "سجل المشاهدة";
+        if (showHistory) RefreshHistoryList();
+    }
+
     private void HistoryList_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
         int index = HistoryList.SelectedIndex;
@@ -274,21 +910,52 @@ public partial class MainWindow : Window
         string url = _history[index].Url;
         HistoryList.SelectedIndex = -1;
         if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && IsHttpUrl(url))
+        {
+            InvalidatePendingMediaRequests();
             ReceiveMedia(url, null);
+        }
     }
 
-    private void PlaySeparateAudio(Uri uri)
+    private void PlaySeparateAudio(Uri uri, IReadOnlyDictionary<string, string>? headers = null, TimeSpan startAt = default)
     {
         AudioPlayer.Stop();
         AudioPlayer.Source = null;
-        AudioPlayer.Source = uri;
-        AudioPlayer.Position = TimeSpan.Zero;
-        AudioPlayer.Play();
+        _audioProxySession?.Dispose();
+        _audioProxySession = null;
+
+        Uri playbackUri = uri;
+        if (RequiresHeaderProxy(headers))
+        {
+            try
+            {
+                // Keep cookies scoped to the original video origin for companion audio.
+                Uri headerOrigin = Uri.TryCreate(_currentVideoUrl, UriKind.Absolute, out var videoOrigin)
+                    ? videoOrigin : uri;
+                _audioProxySession = _mediaHeaderProxy.CreateSession(headerOrigin, headers);
+                playbackUri = _audioProxySession.GetProxyUri(uri);
+                AudioPlayer.RequestHeaders = null;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Audio header proxy unavailable; using direct VLC headers: {ex.Message}");
+                _audioProxySession?.Dispose();
+                _audioProxySession = null;
+                AudioPlayer.RequestHeaders = headers;
+            }
+        }
+        else
+        {
+            AudioPlayer.RequestHeaders = headers;
+        }
+
+        AudioPlayer.Source = playbackUri;
+        AudioPlayer.Play(startAt);
     }
 
-    private void PlayAudioOnly(Uri uri)
+    private void PlayAudioOnly(Uri uri, IReadOnlyDictionary<string, string>? headers = null)
     {
-        ++_playRequestVersion;
+        ClearIncomingQueueSession();
+        _playbackRequestGate.Invalidate();
         SaveCurrentResumePosition();
         _resumeSaveTimer.Stop();
         _controlsTimer.Stop();
@@ -296,26 +963,32 @@ public partial class MainWindow : Window
         PlaybackControls.Visibility = Visibility.Collapsed;
         ClearSubtitleOverlay();
         _currentVideoUrl = null;
+        _currentSeparateAudioUri = null;
+        _currentMediaHeaders = null;
         _resumePromptHandled = false;
-        _imageSlideshowTimer.Stop();
-        _imagePlaylist.Clear();
-        _imageIndex = 0;
-        _imageSlideshowEnabled = false;
-        UpdateImageControls();
+        _pendingSeparateAudio = null;
+        _pendingAudioHeaders = null;
         ExpandMediaForPlayback();
+        StopAudioDeck();
         VideoPlayer.Stop();
         VideoPlayer.Source = null;
         VideoPlayer.Visibility = Visibility.Collapsed;
-        ReceivedImage.Source = null;
         ReceivedImage.Visibility = Visibility.Collapsed;
         WelcomePanel.Visibility = Visibility.Collapsed;
-        PlaySeparateAudio(uri);
+        PlaySeparateAudio(uri, headers);
+        _isPaused = false;
+        PlayPauseButton.Content = "Ⅱ";
     }
 
     private void StopAudioDeck()
     {
         AudioPlayer.Stop();
         AudioPlayer.Source = null;
+        AudioPlayer.RequestHeaders = null;
+        _audioProxySession?.Dispose();
+        _audioProxySession = null;
+        _videoProxySession?.Dispose();
+        _videoProxySession = null;
     }
 
     private void ClearSubtitleOverlay()
@@ -386,7 +1059,6 @@ public partial class MainWindow : Window
             }
             else subtitleText = Encoding.UTF8.GetString(subtitleBytes);
 
-            // Prevent a late subtitle response from attaching to a different video.
             if (VideoPlayer.Source == null
                 || !string.Equals(VideoPlayer.Source.AbsoluteUri, requestedVideoUrl, StringComparison.OrdinalIgnoreCase)
                 || VideoPlayer.Visibility != Visibility.Visible)
@@ -408,7 +1080,7 @@ public partial class MainWindow : Window
         finally
         {
             SubtitleButton.IsEnabled = true;
-            SubtitleButton.Content = "ترجمة عربية";
+            SubtitleButton.Content = "CC";
         }
     }
 
@@ -472,9 +1144,18 @@ public partial class MainWindow : Window
 
     private static bool IsImageUrl(Uri uri)
     {
-        var path = uri.AbsolutePath.ToLowerInvariant();
+        // Social media image links often have no extension or encode the image
+        // format in query parameters (for example ?format=jpg or mime=image/jpeg).
+        var path = Uri.UnescapeDataString(uri.AbsolutePath).ToLowerInvariant();
+        var query = Uri.UnescapeDataString(uri.Query).ToLowerInvariant();
+        var full = Uri.UnescapeDataString(uri.AbsoluteUri).ToLowerInvariant();
         return path.EndsWith(".jpg") || path.EndsWith(".jpeg") || path.EndsWith(".png")
-            || path.EndsWith(".webp") || path.EndsWith(".gif") || path.EndsWith(".bmp");
+            || path.EndsWith(".webp") || path.EndsWith(".gif") || path.EndsWith(".bmp")
+            || path.EndsWith(".avif") || path.EndsWith(".heic") || path.EndsWith(".heif")
+            || path.EndsWith(".tif") || path.EndsWith(".tiff")
+            || Regex.IsMatch(query, @"(?:^|[&?])(?:format|fm|type)=(?:jpg|jpeg|png|webp|gif|bmp|avif|heic|heif)(?:&|$)")
+            || query.Contains("mime=image/") || query.Contains("media_type=image/")
+            || full.Contains("mime=image%2f") || full.Contains("media_type=image%2f");
     }
 
     private async Task DiscoveryLoopAsync(CancellationToken token)
@@ -493,9 +1174,12 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void PlayVideo(Uri uri)
+    private async void PlayVideo(Uri uri, IReadOnlyDictionary<string, string>? headers = null, Uri? separateAudio = null)
     {
-        int requestVersion = ++_playRequestVersion;
+        int requestVersion = _playbackRequestGate.BeginRequest();
+        StopAudioDeck();
+        _pendingSeparateAudio = separateAudio;
+        _pendingAudioHeaders = headers;
         SaveCurrentResumePosition();
         _resumeSaveTimer.Stop();
         _controlsTimer.Stop();
@@ -503,34 +1187,48 @@ public partial class MainWindow : Window
         PlaybackControls.Visibility = Visibility.Collapsed;
         ClearSubtitleOverlay();
         _currentVideoUrl = uri.AbsoluteUri;
+        _currentSeparateAudioUri = separateAudio;
+        _currentMediaHeaders = headers;
+        _isPaused = false;
+        PlayPauseButton.Content = "Ⅱ";
         _resumePromptHandled = false;
-        _imageSlideshowTimer.Stop();
-        _imagePlaylist.Clear();
-        _imageIndex = 0;
-        _imageSlideshowEnabled = false;
-        UpdateImageControls();
         ExpandMediaForPlayback();
-        ReceivedImage.Source = null;
         ReceivedImage.Visibility = Visibility.Collapsed;
-        // Fully detach the previous source before assigning the new request.
-        // MediaOpened is the single place that starts playback after the new source is ready.
         VideoPlayer.Stop();
         VideoPlayer.Source = null;
-        VideoPlayer.Visibility = Visibility.Collapsed;
+
+        Uri playbackUri = uri;
+        if (RequiresHeaderProxy(headers))
+        {
+            try
+            {
+                _videoProxySession = _mediaHeaderProxy.CreateSession(uri, headers);
+                playbackUri = _videoProxySession.GetProxyUri(uri);
+                VideoPlayer.RequestHeaders = null;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Video header proxy unavailable; using direct VLC headers: {ex.Message}");
+                _videoProxySession?.Dispose();
+                _videoProxySession = null;
+                VideoPlayer.RequestHeaders = headers;
+            }
+        }
+        else
+        {
+            VideoPlayer.RequestHeaders = headers;
+        }
+
         WelcomePanel.Visibility = Visibility.Collapsed;
-        PlayPauseButton.Content = "إيقاف مؤقت";
-
-        // Let WPF process the source reset before attaching the next URI.
-        await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Render);
-        await Task.Delay(200);
-
-        // A newer Cast request always wins; stale delayed requests are discarded.
-        if (requestVersion != _playRequestVersion
+        VideoPlayer.Visibility = Visibility.Visible;
+        await Task.Delay(150);
+        // A newer Cast request may have arrived while the old source was clearing.
+        if (!_playbackRequestGate.IsCurrent(requestVersion)
             || !string.Equals(_currentVideoUrl, uri.AbsoluteUri, StringComparison.OrdinalIgnoreCase))
             return;
-
-        VideoPlayer.Source = uri;
-        VideoPlayer.Visibility = Visibility.Visible;
+        VideoPlayer.Source = playbackUri;
+        VideoPlayer.Position = TimeSpan.Zero;
+        VideoPlayer.Play();
     }
 
     private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -581,51 +1279,65 @@ public partial class MainWindow : Window
     {
         PlaybackControls.Visibility = Visibility.Visible;
         _controlsHideTimer.Stop();
-        if (PlayPauseButton.Content?.ToString() != "تشغيل") _controlsHideTimer.Start();
+        if (!_isPaused) _controlsHideTimer.Start();
     }
 
     private void HidePlaybackControlsIfNeeded()
     {
         _controlsHideTimer.Stop();
         if (VideoPlayer.Source != null && VideoPlayer.Visibility == Visibility.Visible
-            && PlayPauseButton.Content?.ToString() != "تشغيل" && !PlaybackControls.IsMouseOver)
+            && !_isPaused && !PlaybackControls.IsMouseOver)
             PlaybackControls.Visibility = Visibility.Collapsed;
     }
 
     private void PlayPause_Click(object sender, RoutedEventArgs e)
     {
-        if (VideoPlayer.Source == null) return;
-        if (PlayPauseButton.Content?.ToString() == "تشغيل")
+        bool videoActive = VideoPlayer.Source != null && VideoPlayer.Visibility == Visibility.Visible;
+        if (!videoActive && !AudioPlayer.HasSource) return;
+        if (_isPaused)
         {
-            VideoPlayer.Play();
-            PlayPauseButton.Content = "إيقاف مؤقت";
-            ShowPlaybackControls();
+            if (videoActive) VideoPlayer.Play();
+            if (AudioPlayer.HasSource) AudioPlayer.Resume();
+            _isPaused = false;
+            PlayPauseButton.Content = "Ⅱ";
+            if (videoActive) ShowPlaybackControls();
         }
         else
         {
-            VideoPlayer.Pause();
-            PlayPauseButton.Content = "تشغيل";
+            if (videoActive) VideoPlayer.Pause();
+            if (AudioPlayer.HasSource) AudioPlayer.Pause();
+            _isPaused = true;
+            PlayPauseButton.Content = "▶";
             _controlsHideTimer.Stop();
-            PlaybackControls.Visibility = Visibility.Visible;
+            if (videoActive) PlaybackControls.Visibility = Visibility.Visible;
         }
     }
 
     private void Back10_Click(object sender, RoutedEventArgs e)
     {
         if (VideoPlayer.Source != null)
+        {
             VideoPlayer.Position = TimeSpan.FromSeconds(Math.Max(0, VideoPlayer.Position.TotalSeconds - 10));
+            if (AudioPlayer.HasSource) AudioPlayer.Seek(VideoPlayer.Position);
+        }
     }
 
     private void Forward10_Click(object sender, RoutedEventArgs e)
     {
         if (VideoPlayer.Source != null && VideoPlayer.NaturalDuration.HasTimeSpan)
+        {
             VideoPlayer.Position = TimeSpan.FromSeconds(Math.Min(VideoPlayer.NaturalDuration.TimeSpan.TotalSeconds, VideoPlayer.Position.TotalSeconds + 10));
+            if (AudioPlayer.HasSource) AudioPlayer.Seek(VideoPlayer.Position);
+        }
     }
 
     private void SeekSlider_MouseLeftButtonUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         if (VideoPlayer.Source != null && VideoPlayer.NaturalDuration.HasTimeSpan)
+        {
             VideoPlayer.Position = TimeSpan.FromSeconds(VideoPlayer.NaturalDuration.TimeSpan.TotalSeconds * SeekSlider.Value / 100.0);
+            if (AudioPlayer.HasSource) AudioPlayer.Seek(VideoPlayer.Position);
+        }
     }
 
     private void VolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -639,7 +1351,82 @@ public partial class MainWindow : Window
         _isMuted = !_isMuted;
         VideoPlayer.IsMuted = _isMuted;
         AudioPlayer.IsMuted = _isMuted;
-        MuteButton.Content = _isMuted ? "إلغاء الكتم" : "كتم";
+        MuteButton.Content = _isMuted ? "×" : "🔊";
+        MuteButton.ToolTip = _isMuted ? "إلغاء الكتم" : "كتم الصوت";
+    }
+
+    private void Repeat_Click(object sender, RoutedEventArgs e)
+    {
+        _repeatMode = _repeatMode switch
+        {
+            RepeatMode.Off => RepeatMode.One,
+            RepeatMode.One => RepeatMode.Playlist,
+            _ => RepeatMode.Off
+        };
+        (RepeatButton.Content, RepeatButton.ToolTip) = _repeatMode switch
+        {
+            RepeatMode.One => ("↻ 1", "تكرار الفيديو الحالي"),
+            RepeatMode.Playlist => ("↻ ∞", "تكرار قائمة التشغيل"),
+            _ => ("↻", "إيقاف التكرار")
+        };
+        if (VideoPlayer.Source != null && VideoPlayer.Visibility == Visibility.Visible)
+            ShowPlaybackControls();
+    }
+
+    private async void DownloadCurrentMedia_Click(object sender, RoutedEventArgs e)
+    {
+        if (!Uri.TryCreate(_currentVideoUrl, UriKind.Absolute, out var sourceUri) || !IsHttpUrl(_currentVideoUrl))
+        {
+            MessageBox.Show("لا يوجد فيديو قابل للتنزيل حاليًا.", "تنزيل الفيديو");
+            return;
+        }
+
+        string extension = Path.GetExtension(sourceUri.AbsolutePath).ToLowerInvariant();
+        string[] supported = { ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg" };
+        if (!supported.Contains(extension, StringComparer.OrdinalIgnoreCase))
+        {
+            MessageBox.Show("التنزيل المباشر متاح حاليًا للملفات ذات الامتداد المعروف فقط. قوائم HLS وDASH والبث الحي تحتاج تنزيلًا مخصصًا حتى لا نحفظ ملف قائمة بدل الفيديو.",
+                "نوع البث غير مدعوم للتنزيل", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        string fileName = Uri.UnescapeDataString(Path.GetFileName(sourceUri.AbsolutePath));
+        if (string.IsNullOrWhiteSpace(fileName)) fileName = "AboEzzat-video" + extension;
+        foreach (char invalid in Path.GetInvalidFileNameChars()) fileName = fileName.Replace(invalid, '_');
+        var dialog = new SaveFileDialog
+        {
+            Title = "حفظ الفيديو",
+            FileName = fileName,
+            DefaultExt = extension,
+            AddExtension = true,
+            OverwritePrompt = true,
+            Filter = $"ملفات {extension}|*{extension}|كل الملفات|*.*"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        DownloadButton.IsEnabled = false;
+        DownloadStatusText.Text = "جاري التنزيل…";
+        try
+        {
+            using var session = _mediaHeaderProxy.CreateSession(sourceUri, _currentMediaHeaders);
+            using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            using var response = await http.GetAsync(session.GetProxyUri(sourceUri), HttpCompletionOption.ResponseHeadersRead);
+            response.EnsureSuccessStatusCode();
+            await using var input = await response.Content.ReadAsStreamAsync();
+            await using var output = new FileStream(dialog.FileName, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, useAsync: true);
+            await input.CopyToAsync(output);
+            DownloadStatusText.Text = "اكتمل التنزيل";
+            MessageBox.Show("تم حفظ الملف بنجاح.", "تنزيل الفيديو", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            DownloadStatusText.Text = "فشل التنزيل";
+            MessageBox.Show("تعذّر تنزيل الملف: " + ex.Message, "تنزيل الفيديو", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            DownloadButton.IsEnabled = true;
+        }
     }
 
     private void UpdatePlaybackControls()
@@ -657,11 +1444,7 @@ public partial class MainWindow : Window
 
     private void VideoPlayer_MediaOpened(object sender, RoutedEventArgs e)
     {
-        // Ignore callbacks that do not belong to the active playback request.
-        if (VideoPlayer.Source == null
-            || string.IsNullOrWhiteSpace(_currentVideoUrl)
-            || !string.Equals(VideoPlayer.Source.AbsoluteUri, _currentVideoUrl, StringComparison.OrdinalIgnoreCase)
-            || _resumePromptHandled) return;
+        if (_resumePromptHandled || VideoPlayer.Source == null) return;
         _resumePromptHandled = true;
         VideoPlayer.Pause();
 
@@ -684,9 +1467,20 @@ public partial class MainWindow : Window
         else VideoPlayer.Position = TimeSpan.Zero;
 
         VideoPlayer.Play();
+        // Start separate audio only after the resume/restart choice is settled.
+        // VLC seeks the audio deck on its Playing event so both streams begin at the same position.
+        if (_pendingSeparateAudio is not null)
+        {
+            var audioUri = _pendingSeparateAudio;
+            var audioHeaders = _pendingAudioHeaders;
+            _pendingSeparateAudio = null;
+            _pendingAudioHeaders = null;
+            PlaySeparateAudio(audioUri, audioHeaders, VideoPlayer.Position);
+        }
         _resumeSaveTimer.Start();
         PlaybackControls.Visibility = Visibility.Visible;
-        PlayPauseButton.Content = "إيقاف مؤقت";
+        _isPaused = false;
+        PlayPauseButton.Content = "Ⅱ";
         _controlsTimer.Start();
         ShowPlaybackControls();
     }
@@ -781,47 +1575,93 @@ public partial class MainWindow : Window
 
     private void VideoPlayer_MediaEnded(object sender, RoutedEventArgs e)
     {
-        if (VideoPlayer.Source == null
-            || string.IsNullOrWhiteSpace(_currentVideoUrl)
-            || !string.Equals(VideoPlayer.Source.AbsoluteUri, _currentVideoUrl, StringComparison.OrdinalIgnoreCase))
-            return;
         _resumeSaveTimer.Stop();
         _controlsTimer.Stop();
         _controlsHideTimer.Stop();
         PlaybackControls.Visibility = Visibility.Collapsed;
-        PlayPauseButton.Content = "تشغيل";
+        _isPaused = true;
+        PlayPauseButton.Content = "▶";
         if (!string.IsNullOrWhiteSpace(_currentVideoUrl)) _resumePositions.Remove(_currentVideoUrl);
         SaveResumePositions();
+
+        if (_repeatMode == RepeatMode.One && ReplayCurrentVideo()) return;
+        if (_repeatMode == RepeatMode.Playlist)
+        {
+            if (_incomingQueueSessionActive && _incomingQueue.Count > 0)
+            {
+                if (PlayIncomingQueueRelative(1) || PlayIncomingQueueAt(0)) return;
+            }
+            else if (ReplayCurrentVideo()) return;
+        }
+
+        if (_incomingQueueSessionActive && _incomingQueueIndex >= 0
+            && _incomingQueueIndex < _incomingQueue.Count
+            && string.Equals(_currentVideoUrl, _incomingQueue[_incomingQueueIndex].VideoUrl,
+                StringComparison.OrdinalIgnoreCase)
+            && PlayIncomingQueueRelative(1))
+            return;
     }
 
     private void ExpandMediaForPlayback()
     {
         if (_isMediaExpanded) return;
         _isMediaExpanded = true;
+        HomeQuickActions.Visibility = Visibility.Collapsed;
+        FullscreenButton.Visibility = Visibility.Visible;
         InfoColumn.Width = new GridLength(0);
         GapColumn.Width = new GridLength(0);
         InfoPanel.Visibility = Visibility.Collapsed;
-        StopButton.Margin = new Thickness(0, 8, 0, 0);
+        StopButton.Visibility = Visibility.Collapsed;
         MediaPanel.Padding = new Thickness(0);
         MediaPanel.CornerRadius = new CornerRadius(0);
+
+        // Android Receiver switches to a clean, edge-to-edge media screen.
+        _savedStyle = WindowStyle;
+        _savedResizeMode = ResizeMode;
+        _savedWindowState = WindowState;
+        _savedWidth = RestoreBounds.Width;
+        _savedHeight = RestoreBounds.Height;
+        _savedLeft = RestoreBounds.Left;
+        _savedTop = RestoreBounds.Top;
+        WindowStyle = WindowStyle.None;
+        ResizeMode = ResizeMode.NoResize;
+        WindowState = WindowState.Maximized;
+        _isFullscreen = true;
     }
 
     private void RestoreHomeLayout()
     {
         _isMediaExpanded = false;
-        InfoColumn.Width = new GridLength(260);
-        GapColumn.Width = new GridLength(14);
+        HomeQuickActions.Visibility = Visibility.Visible;
+        FullscreenButton.Visibility = Visibility.Collapsed;
+        if (_isFullscreen)
+        {
+            WindowStyle = _savedStyle;
+            ResizeMode = _savedResizeMode;
+            WindowState = _savedWindowState;
+            if (_savedWindowState == WindowState.Normal)
+            {
+                Width = _savedWidth; Height = _savedHeight; Left = _savedLeft; Top = _savedTop;
+            }
+            _isFullscreen = false;
+        }
+        InfoColumn.Width = new GridLength(0);
+        GapColumn.Width = new GridLength(0);
         InfoPanel.Visibility = Visibility.Visible;
-        StopButton.Margin = new Thickness(260, 8, 0, 0);
-        MediaPanel.Padding = new Thickness(16);
-        MediaPanel.CornerRadius = new CornerRadius(18);
+        StopButton.Visibility = Visibility.Collapsed;
+        MediaPanel.Padding = new Thickness(0);
+        MediaPanel.CornerRadius = new CornerRadius(0);
     }
 
-    private void StartImagePlaylist(IEnumerable<string> urls)
+    private void StartImagePlaylist(IEnumerable<string> urls, IReadOnlyDictionary<string, string>? headers = null)
     {
+        ClearIncomingQueueSession();
+        _imagePlaylistHeaders = headers;
         _imageSlideshowTimer.Stop();
         _imagePlaylist.Clear();
-        _imagePlaylist.AddRange(urls.Where(IsHttpUrl).Select(x => new Uri(x)).Where(IsImageUrl));
+        _imagePlaylist.AddRange(urls.Where(IsHttpUrl)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(x => new Uri(x)));
         if (_imagePlaylist.Count == 0) return;
 
         // Switching from video/audio to images must stop the previous media deck.
@@ -839,8 +1679,10 @@ public partial class MainWindow : Window
         VideoPlayer.Source = null;
         VideoPlayer.Visibility = Visibility.Collapsed;
         _currentVideoUrl = null;
+        _currentSeparateAudioUri = null;
+        _currentMediaHeaders = null;
         _imageIndex = 0;
-        ShowImage(_imagePlaylist[_imageIndex]);
+        ShowImage(_imagePlaylist[_imageIndex], _imagePlaylistHeaders);
         _imageSlideshowEnabled = _imagePlaylist.Count > 1;
         if (_imageSlideshowEnabled) _imageSlideshowTimer.Start();
         UpdateImageControls();
@@ -850,7 +1692,7 @@ public partial class MainWindow : Window
     {
         if (_imagePlaylist.Count == 0) return;
         _imageIndex = (_imageIndex + direction + _imagePlaylist.Count) % _imagePlaylist.Count;
-        ShowImage(_imagePlaylist[_imageIndex]);
+        ShowImage(_imagePlaylist[_imageIndex], _imagePlaylistHeaders);
         UpdateImageControls();
     }
 
@@ -884,9 +1726,10 @@ public partial class MainWindow : Window
         ImageSlideshowButton.Content = _imageSlideshowEnabled ? "إيقاف العرض" : "تشغيل العرض";
     }
 
-    private void ShowImage(Uri uri)
+    private async void ShowImage(Uri uri, IReadOnlyDictionary<string, string>? headers = null)
     {
-        ++_playRequestVersion;
+        ClearIncomingQueueSession();
+        int imageRequestVersion = _playbackRequestGate.BeginRequest();
         SaveCurrentResumePosition();
         _resumeSaveTimer.Stop();
         _controlsTimer.Stop();
@@ -894,7 +1737,11 @@ public partial class MainWindow : Window
         PlaybackControls.Visibility = Visibility.Collapsed;
         ClearSubtitleOverlay();
         StopAudioDeck();
+        _pendingSeparateAudio = null;
+        _pendingAudioHeaders = null;
         _currentVideoUrl = null;
+        _currentSeparateAudioUri = null;
+        _currentMediaHeaders = null;
         _resumePromptHandled = false;
         ExpandMediaForPlayback();
         VideoPlayer.Stop();
@@ -903,26 +1750,64 @@ public partial class MainWindow : Window
         WelcomePanel.Visibility = Visibility.Collapsed;
         try
         {
+            // Download to a local stream rather than relying on WPF's direct URI
+            // loader; social CDN URLs may redirect or contain long query strings.
+            using var proxySession = RequiresHeaderProxy(headers)
+                ? _mediaHeaderProxy.CreateSession(uri, headers) : null;
+            Uri imageRequestUri = proxySession?.GetProxyUri(uri) ?? uri;
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            using var request = new HttpRequestMessage(HttpMethod.Get, imageRequestUri);
+            if (proxySession is null)
+            {
+                request.Headers.TryAddWithoutValidation("User-Agent",
+                    TryGetRequestHeader(headers, "User-Agent", out var userAgent)
+                        ? userAgent : "AboEzzat-TV/1.0");
+                request.Headers.TryAddWithoutValidation("Accept",
+                    TryGetRequestHeader(headers, "Accept", out var accept) ? accept : "image/*");
+                if (TryGetRequestHeader(headers, "Referer", out var referer))
+                    request.Headers.TryAddWithoutValidation("Referer", referer);
+            }
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            response.EnsureSuccessStatusCode();
+            var bytes = await response.Content.ReadAsByteArrayAsync();
+            if (!_playbackRequestGate.IsCurrent(imageRequestVersion)) return;
+            using var stream = new MemoryStream(bytes);
             var bitmap = new BitmapImage();
             bitmap.BeginInit();
-            bitmap.UriSource = uri;
             bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.StreamSource = stream;
             bitmap.EndInit();
+            bitmap.Freeze();
+            if (!_playbackRequestGate.IsCurrent(imageRequestVersion)) return;
             ReceivedImage.Source = bitmap;
             ReceivedImage.Visibility = Visibility.Visible;
         }
-        catch { ShowHome(); }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Image load failed ({uri}): {ex}");
+            if (_playbackRequestGate.IsCurrent(imageRequestVersion))
+                ShowHome();
+        }
     }
 
-    private void ShowHome()
+    private void ShowHome(long? acceptedOperationSequence = null)
     {
-        ++_playRequestVersion;
+        ClearIncomingQueueSession();
+        if (!acceptedOperationSequence.HasValue)
+            InvalidatePendingMediaRequests();
+        _playbackRequestGate.Invalidate();
+        _pendingSeparateAudio = null;
+        _pendingAudioHeaders = null;
         SaveCurrentResumePosition();
         _resumeSaveTimer.Stop();
         _controlsTimer.Stop();
         _controlsHideTimer.Stop();
         PlaybackControls.Visibility = Visibility.Collapsed;
         RestoreHomeLayout();
+        _currentVideoUrl = null;
+        _currentSeparateAudioUri = null;
+        _currentMediaHeaders = null;
+        _isPaused = false;
         ClearSubtitleOverlay();
         StopAudioDeck();
         VideoPlayer.Stop();
@@ -930,12 +1815,96 @@ public partial class MainWindow : Window
         VideoPlayer.Visibility = Visibility.Collapsed;
         _imageSlideshowTimer.Stop();
         _imagePlaylist.Clear();
+        _imagePlaylistHeaders = null;
         _imageIndex = 0;
         _imageSlideshowEnabled = false;
         ReceivedImage.Source = null;
         ReceivedImage.Visibility = Visibility.Collapsed;
         UpdateImageControls();
         WelcomePanel.Visibility = Visibility.Visible;
+    }
+
+    private void Settings_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Window
+        {
+            Title = "إعدادات AboEzzat Receiver",
+            Width = 470,
+            Height = 300,
+            ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = this,
+            Background = new SolidColorBrush(Color.FromRgb(8, 15, 43)),
+            Foreground = new SolidColorBrush(Color.FromRgb(232, 233, 245))
+        };
+
+        var panel = new StackPanel { Margin = new Thickness(22) };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "حالة الاستقبال والشبكة",
+            FontSize = 22,
+            FontWeight = FontWeights.Bold,
+            Margin = new Thickness(0, 0, 0, 14)
+        });
+        panel.Children.Add(new TextBlock
+        {
+            Text = ReceiverStatusText.Text,
+            FontSize = 15,
+            Foreground = ReceiverStatusText.Foreground,
+            Margin = new Thickness(0, 0, 0, 10)
+        });
+        panel.Children.Add(new TextBlock
+        {
+            Text = "عنوان الريسيفر: " + IpText.Text,
+            FontSize = 16,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 6)
+        });
+        panel.Children.Add(new TextBlock
+        {
+            Text = "المنفذ: " + ReceiverPort,
+            FontSize = 15,
+            Foreground = new SolidColorBrush(Color.FromRgb(174, 185, 220)),
+            Margin = new Thickness(0, 0, 0, 18)
+        });
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+        var copy = new Button { Content = "نسخ عنوان الاستقبال", Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(0, 0, 8, 0) };
+        copy.Click += (_, _) =>
+        {
+            Clipboard.SetText(IpText.Text);
+            copy.Content = "تم النسخ";
+        };
+        var network = new Button { Content = "إعدادات الشبكة", Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(0, 0, 8, 0) };
+        network.Click += (_, _) =>
+        {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:network") { UseShellExecute = true }); }
+            catch (Exception ex) { MessageBox.Show("تعذّر فتح إعدادات الشبكة: " + ex.Message, "إعدادات الريسيفر"); }
+        };
+        var close = new Button { Content = "إغلاق", Padding = new Thickness(18, 8, 18, 8), IsDefault = true, IsCancel = true };
+        buttons.Children.Add(copy);
+        buttons.Children.Add(network);
+        buttons.Children.Add(close);
+        panel.Children.Add(buttons);
+        dialog.Content = panel;
+        dialog.ShowDialog();
+    }
+
+    private void Browser_Click(object sender, RoutedEventArgs e)
+    {
+        if (_browserWindow is { IsVisible: true })
+        {
+            _browserWindow.Activate();
+            return;
+        }
+
+        _browserWindow = new BrowserWindow { Owner = this };
+        _browserWindow.Closed += (_, _) => _browserWindow = null;
+        _browserWindow.Show();
     }
 
     private void Stop_Click(object sender, RoutedEventArgs e) => ShowHome();
@@ -965,6 +1934,16 @@ public partial class MainWindow : Window
 
     private void StopServer()
     {
-        try { _serverCts?.Cancel(); _listener?.Stop(); _listener?.Close(); } catch { }
+        try
+        {
+            _serverCts?.Cancel();
+            _incomingRequests.Writer.TryComplete();
+            while (_incomingRequests.Reader.TryRead(out var pending))
+                try { pending.Response.Close(); } catch { }
+            _listener?.Stop();
+            _listener?.Close();
+            _mediaHeaderProxy.Dispose();
+        }
+        catch { }
     }
 }
