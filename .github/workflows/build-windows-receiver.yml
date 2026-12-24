@@ -1,0 +1,62 @@
+name: Windows Receiver Tests and Installer
+
+on:
+  push:
+    branches:
+      - main
+      - integration/windows-receiver-selected
+      - feature/libvlc-header-playback
+    paths:
+      - "windows/**"
+      - "windows.Tests/**"
+      - "installer/**"
+      - ".github/workflows/build-windows-receiver.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "windows/**"
+      - "windows.Tests/**"
+      - "installer/**"
+      - "docs/**"
+      - ".github/workflows/build-windows-receiver.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows-installer:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run MediaHeaderProxy security and playback regression checks
+        run: dotnet run --project windows.Tests/AboEzzatReceiver.Windows.Tests.csproj --configuration Release
+
+      - name: Restore
+        run: dotnet restore windows/AboEzzatReceiver.Windows.csproj --runtime win-x64
+
+      - name: Publish self-contained Windows x64 app
+        run: dotnet publish windows/AboEzzatReceiver.Windows.csproj --configuration Release --runtime win-x64 --self-contained true --no-restore -p:PublishSingleFile=false -o windows/publish/win-x64
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build Setup.exe
+        shell: pwsh
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) { throw "Inno Setup compiler not found: $compiler" }
+          & $compiler installer/AboEzzat-TV.iss /Oinstaller/Output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: AboEzzat-TV-Windows-Setup
+          path: installer/Output/AboEzzat-TV-Setup.exe
+          if-no-files-found: error
