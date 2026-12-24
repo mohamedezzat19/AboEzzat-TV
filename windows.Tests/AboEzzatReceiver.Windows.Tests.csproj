@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../windows/MediaHeaderProxy.cs" Link="MediaHeaderProxy.cs" />
+    <Compile Include="../windows/TcpHttpListener.cs" Link="TcpHttpListener.cs" />
+    <Compile Include="../windows/MediaRequestOrderGate.cs" Link="MediaRequestOrderGate.cs" />
+    <Compile Include="../windows/PlaybackRequestGate.cs" Link="PlaybackRequestGate.cs" />
+  </ItemGroup>
+</Project>
