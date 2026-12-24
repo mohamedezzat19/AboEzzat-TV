@@ -297,10 +297,16 @@ public partial class MainWindow : Window
         ClearSubtitleOverlay();
         _currentVideoUrl = null;
         _resumePromptHandled = false;
+        _imageSlideshowTimer.Stop();
+        _imagePlaylist.Clear();
+        _imageIndex = 0;
+        _imageSlideshowEnabled = false;
+        UpdateImageControls();
         ExpandMediaForPlayback();
         VideoPlayer.Stop();
         VideoPlayer.Source = null;
         VideoPlayer.Visibility = Visibility.Collapsed;
+        ReceivedImage.Source = null;
         ReceivedImage.Visibility = Visibility.Collapsed;
         WelcomePanel.Visibility = Visibility.Collapsed;
         PlaySeparateAudio(uri);
@@ -498,7 +504,13 @@ public partial class MainWindow : Window
         ClearSubtitleOverlay();
         _currentVideoUrl = uri.AbsoluteUri;
         _resumePromptHandled = false;
+        _imageSlideshowTimer.Stop();
+        _imagePlaylist.Clear();
+        _imageIndex = 0;
+        _imageSlideshowEnabled = false;
+        UpdateImageControls();
         ExpandMediaForPlayback();
+        ReceivedImage.Source = null;
         ReceivedImage.Visibility = Visibility.Collapsed;
         // Fully detach the previous source before assigning the new request.
         // MediaOpened is the single place that starts playback after the new source is ready.
@@ -645,7 +657,11 @@ public partial class MainWindow : Window
 
     private void VideoPlayer_MediaOpened(object sender, RoutedEventArgs e)
     {
-        if (_resumePromptHandled || VideoPlayer.Source == null) return;
+        // Ignore callbacks that do not belong to the active playback request.
+        if (VideoPlayer.Source == null
+            || string.IsNullOrWhiteSpace(_currentVideoUrl)
+            || !string.Equals(VideoPlayer.Source.AbsoluteUri, _currentVideoUrl, StringComparison.OrdinalIgnoreCase)
+            || _resumePromptHandled) return;
         _resumePromptHandled = true;
         VideoPlayer.Pause();
 
@@ -765,6 +781,10 @@ public partial class MainWindow : Window
 
     private void VideoPlayer_MediaEnded(object sender, RoutedEventArgs e)
     {
+        if (VideoPlayer.Source == null
+            || string.IsNullOrWhiteSpace(_currentVideoUrl)
+            || !string.Equals(VideoPlayer.Source.AbsoluteUri, _currentVideoUrl, StringComparison.OrdinalIgnoreCase))
+            return;
         _resumeSaveTimer.Stop();
         _controlsTimer.Stop();
         _controlsHideTimer.Stop();
