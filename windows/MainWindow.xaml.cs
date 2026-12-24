@@ -969,6 +969,7 @@ public partial class MainWindow : Window
         _pendingSeparateAudio = null;
         _pendingAudioHeaders = null;
         ExpandMediaForPlayback();
+        StopImageSlideshowForMedia();
         StopAudioDeck();
         VideoPlayer.Stop();
         VideoPlayer.Source = null;
@@ -978,6 +979,18 @@ public partial class MainWindow : Window
         PlaySeparateAudio(uri, headers);
         _isPaused = false;
         PlayPauseButton.Content = "Ⅱ";
+    }
+
+    private void StopImageSlideshowForMedia()
+    {
+        _imageSlideshowTimer.Stop();
+        _imagePlaylist.Clear();
+        _imagePlaylistHeaders = null;
+        _imageIndex = 0;
+        _imageSlideshowEnabled = false;
+        ReceivedImage.Source = null;
+        ReceivedImage.Visibility = Visibility.Collapsed;
+        UpdateImageControls();
     }
 
     private void StopAudioDeck()
@@ -1193,7 +1206,7 @@ public partial class MainWindow : Window
         PlayPauseButton.Content = "Ⅱ";
         _resumePromptHandled = false;
         ExpandMediaForPlayback();
-        ReceivedImage.Visibility = Visibility.Collapsed;
+        StopImageSlideshowForMedia();
         VideoPlayer.Stop();
         VideoPlayer.Source = null;
 
@@ -1444,7 +1457,10 @@ public partial class MainWindow : Window
 
     private void VideoPlayer_MediaOpened(object sender, RoutedEventArgs e)
     {
-        if (_resumePromptHandled || VideoPlayer.Source == null) return;
+        if (_resumePromptHandled
+            || VideoPlayer.Source == null
+            || VideoPlayer.Visibility != Visibility.Visible
+            || string.IsNullOrWhiteSpace(_currentVideoUrl)) return;
         _resumePromptHandled = true;
         VideoPlayer.Pause();
 
@@ -1575,6 +1591,10 @@ public partial class MainWindow : Window
 
     private void VideoPlayer_MediaEnded(object sender, RoutedEventArgs e)
     {
+        if (VideoPlayer.Source == null
+            || VideoPlayer.Visibility != Visibility.Visible
+            || string.IsNullOrWhiteSpace(_currentVideoUrl))
+            return;
         _resumeSaveTimer.Stop();
         _controlsTimer.Stop();
         _controlsHideTimer.Stop();
