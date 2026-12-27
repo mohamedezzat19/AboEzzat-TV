@@ -85,6 +85,16 @@ public partial class MainWindow : Window
     private double _savedWidth, _savedHeight, _savedLeft, _savedTop;
 
     private sealed record HistoryEntry(string Title, string Url, DateTime PlayedAt);
+    private sealed record WelcomePreferences(
+        string Brand, string Greeting, string Hint,
+        bool ShowBrand, bool ShowGreeting, bool ShowHint, bool ShowConnectionCard);
+    private WelcomePreferences _welcomePreferences = new(
+        "ABO EZZAT • RECEIVER", "أهلاً بك يا أبو عزت", "في انتظار الرابط من جهازك",
+        true, true, true, true);
+    private string WelcomePreferencesFile => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "AboEzzatTV", "welcome-settings.json");
+
     private readonly List<HistoryEntry> _history = new();
     private int _historyNavigationIndex;
     private bool _navigatingHistory;
@@ -96,6 +106,8 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        LoadWelcomePreferences();
+        ApplyWelcomePreferences();
         AudioPlayer = new VlcAudioPlayback();
         VideoPlayer.OverlayContent = VideoOverlayLayer;
         LoadHistory();
@@ -1844,14 +1856,58 @@ public partial class MainWindow : Window
         WelcomePanel.Visibility = Visibility.Visible;
     }
 
+    private void LoadWelcomePreferences()
+    {
+        try
+        {
+            if (File.Exists(WelcomePreferencesFile))
+            {
+                var loaded = JsonSerializer.Deserialize<WelcomePreferences>(
+                    File.ReadAllText(WelcomePreferencesFile));
+                if (loaded is not null) _welcomePreferences = loaded;
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Welcome settings load failed: {ex.Message}");
+        }
+    }
+
+    private void ApplyWelcomePreferences()
+    {
+        WelcomeBrandText.Text = _welcomePreferences.Brand;
+        WelcomeGreetingText.Text = _welcomePreferences.Greeting;
+        WelcomeHintText.Text = _welcomePreferences.Hint;
+        WelcomeBrandText.Visibility = _welcomePreferences.ShowBrand && !string.IsNullOrWhiteSpace(_welcomePreferences.Brand)
+            ? Visibility.Visible : Visibility.Collapsed;
+        WelcomeGreetingText.Visibility = _welcomePreferences.ShowGreeting && !string.IsNullOrWhiteSpace(_welcomePreferences.Greeting)
+            ? Visibility.Visible : Visibility.Collapsed;
+        WelcomeHintText.Visibility = _welcomePreferences.ShowHint && !string.IsNullOrWhiteSpace(_welcomePreferences.Hint)
+            ? Visibility.Visible : Visibility.Collapsed;
+        InfoPanel.Visibility = _welcomePreferences.ShowConnectionCard ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void SaveWelcomePreferences(WelcomePreferences preferences)
+    {
+        string folder = Path.GetDirectoryName(WelcomePreferencesFile)!;
+        Directory.CreateDirectory(folder);
+        string temp = WelcomePreferencesFile + ".tmp";
+        File.WriteAllText(temp, JsonSerializer.Serialize(preferences, new JsonSerializerOptions { WriteIndented = true }));
+        File.Move(temp, WelcomePreferencesFile, true);
+        _welcomePreferences = preferences;
+        ApplyWelcomePreferences();
+    }
+
     private void Settings_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new Window
         {
-            Title = "إعدادات AboEzzat Receiver",
-            Width = 470,
-            Height = 300,
-            ResizeMode = ResizeMode.NoResize,
+            Title = "إعدادات شاشة الترحيب والريسيفر",
+            Width = 540,
+            Height = 590,
+            MinWidth = 500,
+            MinHeight = 520,
+            ResizeMode = ResizeMode.CanResize,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Owner = this,
             Background = new SolidColorBrush(Color.FromRgb(8, 15, 43)),
@@ -1861,56 +1917,94 @@ public partial class MainWindow : Window
         var panel = new StackPanel { Margin = new Thickness(22) };
         panel.Children.Add(new TextBlock
         {
-            Text = "حالة الاستقبال والشبكة",
+            Text = "تخصيص شاشة الترحيب",
             FontSize = 22,
             FontWeight = FontWeights.Bold,
-            Margin = new Thickness(0, 0, 0, 14)
-        });
-        panel.Children.Add(new TextBlock
-        {
-            Text = ReceiverStatusText.Text,
-            FontSize = 15,
-            Foreground = ReceiverStatusText.Foreground,
-            Margin = new Thickness(0, 0, 0, 10)
-        });
-        panel.Children.Add(new TextBlock
-        {
-            Text = "عنوان الريسيفر: " + IpText.Text,
-            FontSize = 16,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 6)
-        });
-        panel.Children.Add(new TextBlock
-        {
-            Text = "المنفذ: " + ReceiverPort,
-            FontSize = 15,
-            Foreground = new SolidColorBrush(Color.FromRgb(174, 185, 220)),
-            Margin = new Thickness(0, 0, 0, 18)
+            Margin = new Thickness(0, 0, 0, 16)
         });
 
-        var buttons = new StackPanel
+        TextBox AddEditor(string label, string value, int height = 38)
         {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right
+            panel.Children.Add(new TextBlock
+            {
+                Text = label, FontSize = 14, Foreground = new SolidColorBrush(Color.FromRgb(174, 195, 230)),
+                Margin = new Thickness(0, 8, 0, 5)
+            });
+            var input = new TextBox
+            {
+                Text = value, Height = height, Padding = new Thickness(9, 7, 9, 7),
+                FontSize = 15, TextWrapping = TextWrapping.Wrap, AcceptsReturn = height > 38,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            };
+            panel.Children.Add(input);
+            return input;
+        }
+
+        var brand = AddEditor("اسم / علامة شاشة الترحيب", _welcomePreferences.Brand);
+        var greeting = AddEditor("رسالة الترحيب", _welcomePreferences.Greeting);
+        var hint = AddEditor("النص الإرشادي", _welcomePreferences.Hint, 58);
+
+        CheckBox AddToggle(string label, bool value)
+        {
+            var check = new CheckBox
+            {
+                Content = label, IsChecked = value, Margin = new Thickness(0, 7, 0, 0),
+                Foreground = new SolidColorBrush(Color.FromRgb(232, 233, 245)), FontSize = 14
+            };
+            panel.Children.Add(check);
+            return check;
+        }
+
+        var showBrand = AddToggle("إظهار العلامة", _welcomePreferences.ShowBrand);
+        var showGreeting = AddToggle("إظهار رسالة الترحيب", _welcomePreferences.ShowGreeting);
+        var showHint = AddToggle("إظهار النص الإرشادي", _welcomePreferences.ShowHint);
+        var showCard = AddToggle("إظهار بطاقة حالة الاتصال وعنوان IP", _welcomePreferences.ShowConnectionCard);
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = "حالة الاستقبال: " + ReceiverStatusText.Text + "\nالعنوان: " + IpText.Text + "    •    المنفذ: " + ReceiverPort,
+            FontSize = 12, Foreground = new SolidColorBrush(Color.FromRgb(174, 185, 220)),
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 14, 0, 12)
+        });
+
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var save = new Button { Content = "حفظ التغييرات", Padding = new Thickness(16, 9, 16, 9), Margin = new Thickness(0, 0, 8, 0), IsDefault = true };
+        save.Click += (_, _) =>
+        {
+            try
+            {
+                SaveWelcomePreferences(new WelcomePreferences(
+                    brand.Text.Trim(), greeting.Text.Trim(), hint.Text.Trim(),
+                    showBrand.IsChecked == true, showGreeting.IsChecked == true,
+                    showHint.IsChecked == true, showCard.IsChecked == true));
+                dialog.DialogResult = true;
+                dialog.Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("تعذر حفظ إعدادات الترحيب: " + ex.Message, "إعدادات الريسيفر",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         };
-        var copy = new Button { Content = "نسخ عنوان الاستقبال", Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(0, 0, 8, 0) };
+        var copy = new Button { Content = "نسخ عنوان الاستقبال", Padding = new Thickness(12, 9, 12, 9), Margin = new Thickness(0, 0, 8, 0) };
         copy.Click += (_, _) =>
         {
-            Clipboard.SetText(IpText.Text);
-            copy.Content = "تم النسخ";
+            try { Clipboard.SetText(IpText.Text); copy.Content = "تم النسخ"; }
+            catch (Exception ex) { MessageBox.Show("تعذر النسخ: " + ex.Message); }
         };
-        var network = new Button { Content = "إعدادات الشبكة", Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(0, 0, 8, 0) };
+        var network = new Button { Content = "إعدادات الشبكة", Padding = new Thickness(12, 9, 12, 9), Margin = new Thickness(0, 0, 8, 0) };
         network.Click += (_, _) =>
         {
             try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:network") { UseShellExecute = true }); }
             catch (Exception ex) { MessageBox.Show("تعذّر فتح إعدادات الشبكة: " + ex.Message, "إعدادات الريسيفر"); }
         };
-        var close = new Button { Content = "إغلاق", Padding = new Thickness(18, 8, 18, 8), IsDefault = true, IsCancel = true };
+        var close = new Button { Content = "إغلاق", Padding = new Thickness(16, 9, 16, 9), IsCancel = true };
+        buttons.Children.Add(save);
         buttons.Children.Add(copy);
         buttons.Children.Add(network);
         buttons.Children.Add(close);
         panel.Children.Add(buttons);
-        dialog.Content = panel;
+        dialog.Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         dialog.ShowDialog();
     }
 
