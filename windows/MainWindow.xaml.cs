@@ -1978,7 +1978,6 @@ public partial class MainWindow : Window
                     showBrand.IsChecked == true, showGreeting.IsChecked == true,
                     showHint.IsChecked == true, showCard.IsChecked == true));
                 dialog.DialogResult = true;
-                dialog.Close();
             }
             catch (Exception ex)
             {
