@@ -82,8 +82,9 @@ static string SignReceiverRequest(string method, string target, byte[] body, str
 {
     string bodyHash = Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(body))
         .TrimEnd('=').Replace('+', '-').Replace('/', '_');
-    string canonical = method + "\\n" + target + "\\n" + bodyHash + "\\n" + timestamp + "\\n" + nonce
-        + (string.IsNullOrEmpty(clientId) ? string.Empty : "\\n" + clientId);
+    var canonicalParts = new List<string> { method, target, bodyHash, timestamp, nonce };
+    if (!string.IsNullOrEmpty(clientId)) canonicalParts.Add(clientId);
+    string canonical = string.Join(((char)10).ToString(), canonicalParts);
     using var hmac = new System.Security.Cryptography.HMACSHA256(Encoding.UTF8.GetBytes(secret));
     return Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(canonical)))
         .TrimEnd('=').Replace('+', '-').Replace('/', '_');
