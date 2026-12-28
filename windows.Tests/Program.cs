@@ -6,6 +6,7 @@ using System.Text;
 using AboEzzatReceiver.Windows;
 
 RunPlaybackRequestGateTests();
+RunReceiverRequestAuthenticatorTests();
 await RunTcpRequestOrderingTestAsync();
 await TcpAdmissionSaturationTests.RunAsync();
 await RunBoundedPlaylistTestsAsync();
@@ -16,6 +17,77 @@ await RunRedirectToOtherLoopbackIsBlockedAsync();
 
 Console.WriteLine("All Windows receiver and MediaHeaderProxy regression checks passed.");
 
+
+
+static void RunReceiverRequestAuthenticatorTests()
+{
+    string replayPath = Path.Combine(Path.GetTempPath(), "AboEzzatAuthTests", Guid.NewGuid().ToString("N") + ".json");
+    const string secret = "0123456789abcdef0123456789abcdef01234567890";
+    const string clientId = "6a4b8c2d-3e1f-4a5b-9c7d-1234567890ab";
+    const string target = "/play?source=cast";
+    byte[] body = Encoding.UTF8.GetBytes("{\\"url\\":\\"https://media.example/video.mp4\\"}");
+    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    string timestamp = now.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    string nonce = "nonce-0123456789-abcdef";
+    string signature = SignReceiverRequest("POST", target, body, timestamp, nonce, clientId, secret);
+
+    try
+    {
+        var authenticator = new ReceiverRequestAuthenticator(replayPath);
+        Assert(authenticator.TryValidate("POST", target, body, timestamp, nonce, signature,
+            clientId, secret, now, out string validError),
+            "A correctly signed Cast request was rejected: " + validError);
+
+        var afterRestart = new ReceiverRequestAuthenticator(replayPath);
+        Assert(!afterRestart.TryValidate("POST", target, body, timestamp, nonce, signature,
+            clientId, secret, now, out string replayError) && replayError == "replayed-nonce",
+            "A previously accepted nonce was not rejected after authenticator restart.");
+
+        string tamperNonce = "nonce-9876543210-fedcba";
+        string tamperSignature = SignReceiverRequest("POST", target, body, timestamp, tamperNonce, clientId, secret);
+        byte[] alteredBody = Encoding.UTF8.GetBytes("{\\"url\\":\\"https://attacker.example/changed.mp4\\"}");
+        Assert(!authenticator.TryValidate("POST", target, alteredBody, timestamp, tamperNonce,
+            tamperSignature, clientId, secret, now, out string tamperError)
+            && tamperError == "signature-mismatch",
+            "A request body changed after signing was accepted.");
+
+        string expiredTimestamp = (now - 91_000).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string expiredNonce = "nonce-expired-123456";
+        string expiredSignature = SignReceiverRequest("POST", target, body, expiredTimestamp, expiredNonce, clientId, secret);
+        Assert(!authenticator.TryValidate("POST", target, body, expiredTimestamp, expiredNonce,
+            expiredSignature, clientId, secret, now, out string expiredError)
+            && expiredError == "request-time-out-of-range",
+            "A signed request outside the 90-second clock window was accepted.");
+
+        string legacyNonce = "nonce-legacy-123456";
+        string legacySignature = SignReceiverRequest("GET", "/?command=status", Array.Empty<byte>(),
+            timestamp, legacyNonce, null, secret);
+        Assert(authenticator.TryValidate("GET", "/?command=status", Array.Empty<byte>(), timestamp,
+            legacyNonce, legacySignature, null, secret, now, out string legacyError),
+            "A valid legacy request without a client ID was rejected: " + legacyError);
+
+        Console.WriteLine("PASS: Cast HMAC canonical request accepted; altered body and expired signatures rejected.");
+        Console.WriteLine("PASS: replay nonce remains rejected after authenticator restart.");
+        Console.WriteLine("PASS: legacy signed request without client ID remains supported.");
+    }
+    finally
+    {
+        try { if (File.Exists(replayPath)) File.Delete(replayPath); } catch { }
+        try { if (Directory.Exists(Path.GetDirectoryName(replayPath)!)) Directory.Delete(Path.GetDirectoryName(replayPath)!, true); } catch { }
+    }
+}
+
+static string SignReceiverRequest(string method, string target, byte[] body, string timestamp,
+    string nonce, string? clientId, string secret)
+{
+    string bodyHash = Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(body))
+        .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    string canonical = method + "\\n" + target + "\\n" + bodyHash + "\\n" + timestamp + "\\n" + nonce
+        + (string.IsNullOrEmpty(clientId) ? string.Empty : "\\n" + clientId);
+    using var hmac = new System.Security.Cryptography.HMACSHA256(Encoding.UTF8.GetBytes(secret));
+    return Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(canonical)))
+        .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+}
 
 static void RunPlaybackRequestGateTests()
 {
