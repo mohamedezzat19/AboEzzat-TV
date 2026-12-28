@@ -1,60 +1,77 @@
-# بروتوكول الاستقبال الحالي | AboEzzat Cast ↔ Receiver
+# بروتوكول الاستقبال | AboEzzat Cast ↔ Receiver
 
-هذه الملاحظات مستخرجة من `ReceiverServerService.java` في المستودع الأصلي. الغرض منها توثيق التوافق قبل تنفيذ أي منصة جديدة.
+هذه الوثيقة توثق العقد الأمني الحالي الذي يستخدمه Android Receiver وAboEzzat Cast. يجب تنفيذ التوافق في مستودع Windows دون تغيير مستودعي Android Receiver أو Cast.
 
-## Receiver الحالي
+## النقل وهوية الريسيفر
 
-- HTTP listener على المنفذ الافتراضي `8081` (يمكن تغييره من إعدادات الريسيفر).
-- اكتشاف UDP multicast على المجموعة `239.255.42.99` والمنفذ `37020`.
-- رسالة الإعلان كل نحو 1.2 ثانية بالشكل:
-  `ABOEZZAT_RECEIVER|<LAN-IP>|<port>`
+- Android Receiver يستقبل واجهة التحكم عبر TLS فقط على منفذ الريسيفر المضبوط (الافتراضي 8081).
+- هوية TLS شهادة EC ثابتة لكل تثبيت، وبصمتها SHA-256 للشهادة DER ثم Base64URL دون padding.
+- Cast يقرأ البصمة من QR ويثبتها قبل الاتصال. لا يجوز قبول شهادة مختلفة تلقائيًا أو الرجوع إلى HTTP عند فشل TLS.
+- QR يحتوي JSON بالحقول: `type=aboezzat_receiver_pair`, `version=1`, `host`, `port`, `code`, `fingerprint`, `name`.
 
-## HTTP endpoints التي يقبلها الريسيفر
+## الربط الأولي
 
-### إرسال رابط فيديو أو صورة
+- رمز الربط ثمانية أرقام، صالح لخمس دقائق، وبحد أقصى خمس محاولات فاشلة.
+- الطلب: `POST /pair` عبر HTTPS مع `Content-Type: application/json`.
+- جسم الطلب يحتوي `code` و`client_id`، وقد يحتوي `cast_fingerprint`.
+- النجاح يعيد JSON يتضمن `paired: true` و`secret`.
+- المفتاح السري منفصل لكل تثبيت Cast، ويُخزن مشفرًا في Android Receiver. لا يُرسل في URL ولا يُقبل رمز الربط في GET أو query string.
 
-`POST /play`
+## توقيع الطلبات بعد الربط
 
-Body JSON مثال:
+كل طلب HTTPS بعد الربط يحمل:
+- `X-AboEzzat-Time`: وقت Unix بالمللي ثانية.
+- `X-AboEzzat-Nonce`: قيمة فريدة.
+- `X-AboEzzat-Signature`: توقيع HMAC-SHA256 بصيغة Base64URL دون padding.
+- `X-AboEzzat-Client`: معرّف تثبيت Cast.
 
-```json
-{
-  "url": "https://example.com/media.mp4",
-  "headers": {
-    "user-agent": "...",
-    "referer": "..."
-  }
-}
+النص القانوني الموقّع، مع فواصل newline حرفية:
+
+```text
+UPPERCASE_METHOD
+/path-and-query
+BASE64URL(SHA256(raw-request-body))
+timestamp
+nonce
+client-id
 ```
 
-الريسيفر يقبل URL من نوع HTTP/HTTPS فقط. رؤوس الطلب المسموح تمريرها للمشغل: `user-agent`, `referer`, `origin`, `accept`, `accept-language`, `cookie` مع حدود طول ومنع CR/LF.
+يُحذف سطر client-id فقط في الطلبات القديمة التي لا ترسل هذا الحقل. المفتاح هو نص السر الذي أعاده الربط، ويستخدم HMAC-SHA256. يجب مقارنة التوقيع بطريقة ثابتة الزمن.
 
-### أوامر عبر query string
+قواعد التحقق الحالية:
+- فرق الوقت لا يتجاوز 90 ثانية في أي اتجاه.
+- nonce طوله من 16 إلى 80 حرفًا.
+- نافذة منع إعادة التشغيل تحتفظ بالـ nonces لمدة 120 ثانية، وتُحفظ عبر إعادة تشغيل الخدمة.
+- الحد الأقصى للنافذة 4096 nonce.
+- لا يُستهلك nonce إلا بعد صحة التوقيع.
 
-- `/?command=ping`
-- `/?command=status`
-- `/?command=stop`
-- `/?command=play_pause`
-- `/?command=rw`
-- `/?command=ff`
-- `/?command=next`
-- `/?command=prev`
-- `/?command=volume_up`
-- `/?command=volume_down`
-- `/?command=mute`
+## واجهات التحكم المعروفة
 
-كما يقبل رابط الوسائط من query parameter باسم `url` أو `video`، والصوت باسم `audio`.
+- `POST /play`: استقبال رابط الوسائط وبيانات الرؤوس.
+- `POST /queue`: استقبال عناصر قائمة التشغيل.
+- `POST /pair`: الربط الأولي فقط، ولا يحتاج توقيعًا سابقًا لكنه يحتاج TLS مثبت البصمة ورمزًا صالحًا.
+- `POST /share/chunk` و`POST /share/finish`: نقل ملفات داخلي مرتبط بالربط.
 
-> هذه قائمة بالأوامر التي يجب مطابقتها مع كود AboEzzat Cast قبل اعتمادها كعقد API نهائي؛ بعض الأوامر يتم التعامل معها داخل MainActivity.
+الأوامر القديمة عبر query مثل `/?command=stop` و`/?command=status` ما زالت جزءًا من توافق HTTP القديم، لكنها ليست بديلًا عن واجهة التحكم الموقعة الحديثة.
 
-## ملاحظات توافق المنصات الجديدة
+## حالة Windows الحالية والفجوة المعروفة
 
-1. لا تغيّر المنفذ أو صيغة JSON أو أسماء الأوامر في AboEzzat Cast الأصلي دون خطة توافق واختبار.
-2. اكتشاف UDP multicast قد لا يكون متاحًا أو موثوقًا في تطبيقات الويب على التلفزيون؛ يلزم اختبار عملي.
-3. تطبيقات TV والويب قد لا تقدر على فتح HTTP listener مثل Android Service. إذا لم يتوفر ذلك، نحتاج مسارًا بديلًا (مثل polling/relay initiated by TV) أو إضافة منفصلة إلى Cast.
-4. لا نعتبر الاكتشاف أو التشغيل متوافقًا حتى يتم اختبار إرسال حقيقي من AboEzzat Cast على الجهاز المستهدف.
+Windows Receiver الحالي يستمع إلى HTTP على المنفذ 8081 ويدعم استقبال الوسائط والأوامر القديمة. لكنه حتى هذه المرحلة لا يقدم TLS مثبت البصمة، ولا QR pairing، ولا التحقق من HMAC؛ لذلك لا نعتبره متوافقًا أمنيًا مع إصدار AboEzzat Cast الحالي حتى تنفيذ هذه الطبقات واختبارها فعليًا.
 
-## المصدر
+أُضيفت وحدة مستقلة `ReceiverRequestAuthenticator` لاختبار صيغة HMAC والتحقق من الوقت ومنع إعادة استخدام nonce مع تخزين دائم. هذه الوحدة تأسيسية وليست مدمجة بعد في مستمع الشبكة، ولا تجعل Windows آمنًا أو متوافقًا بمفردها.
 
-- [ReceiverServerService.java](https://github.com/mohamedezzat19/AboEzzat-Receiver/blob/main/app/src/main/java/com/aboezzat/receiver/ReceiverServerService.java)
-- [AboEzzat Cast](https://github.com/mohamedezzat19/AboEzzat-Cast)
+## متطلبات إكمال التوافق
+
+1. شهادة EC مستقرة لكل تثبيت Windows وبصمة SHA-256 متوافقة مع تنسيق QR.
+2. نقل TLS على المنفذ الذي يعلنه QR، مع الحفاظ على مسار استقبال HTTP القديم للأجهزة/التطبيقات التي تحتاجه دون خفض أمان Cast.
+3. شاشة رمز ربط وQR بنفس بنية Android، مع صلاحية خمس دقائق وحد المحاولات.
+4. تخزين أسرار العملاء بأمان، وربط السر بمعرّف client_id.
+5. دمج التحقق من التوقيع ومنع إعادة التشغيل في مسار الطلب قبل تنفيذ أي أمر أو تغيير حالة.
+6. اختبار ربط وتشغيل حقيقي من AboEzzat Cast على Windows؛ نجاح البناء وحده لا يثبت التوافق.
+
+## المصادر
+
+- [Android Receiver server](https://github.com/mohamedezzat19/AboEzzat-Receiver/blob/main/app/src/main/java/com/aboezzat/receiver/ReceiverServerService.java)
+- [Android Receiver TLS identity](https://github.com/mohamedezzat19/AboEzzat-Receiver/blob/main/app/src/main/java/com/aboezzat/receiver/ReceiverTlsIdentity.java)
+- [Android Receiver pairing UI](https://github.com/mohamedezzat19/AboEzzat-Receiver/blob/main/app/src/main/java/com/aboezzat/receiver/MainActivity.java)
+- [AboEzzat Cast API client](https://github.com/mohamedezzat19/AboEzzat-Cast/blob/main/app/src/main/java/com/aboezzat/share/ReceiverApiClient.java)
