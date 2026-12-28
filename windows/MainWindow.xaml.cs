@@ -1968,6 +1968,60 @@ public partial class MainWindow : Window
         SaveWelcomePreferences(_welcomePreferences with { BackgroundPath = saved });
     }
 
+    private async Task ChooseAndroidWelcomeBackgroundAsync(string fileName, Button sourceButton)
+    {
+        string? temporary = null;
+        try
+        {
+            sourceButton.IsEnabled = false;
+            string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "AboEzzatTV", "assets");
+            Directory.CreateDirectory(folder);
+            temporary = Path.Combine(folder, "android-background-download.tmp");
+            string url = "https://raw.githubusercontent.com/mohamedezzat19/AboEzzat-Receiver/main/app/src/main/assets/welcome_backgrounds/"
+                + Uri.EscapeDataString(fileName);
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("AboEzzat-TV/1.0");
+            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength is long length && (length <= 0 || length > 30L * 1024 * 1024))
+                throw new InvalidDataException("حجم الخلفية غير صالح (الحد الأقصى 30 ميجابايت).");
+            await using (var input = await response.Content.ReadAsStreamAsync())
+            await using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                byte[] buffer = new byte[81920];
+                int count;
+                long total = 0;
+                while ((count = await input.ReadAsync(buffer)) > 0)
+                {
+                    total += count;
+                    if (total > 30L * 1024 * 1024)
+                        throw new InvalidDataException("حجم الخلفية أكبر من 30 ميجابايت.");
+                    await output.WriteAsync(buffer.AsMemory(0, count));
+                }
+            }
+            string? saved = CopyWelcomeImageToAssets(temporary, "welcome_background_" + Path.GetFileNameWithoutExtension(fileName) + ".img");
+            if (saved is null) return;
+            SaveWelcomePreferences(_welcomePreferences with { BackgroundPath = saved });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("تعذر تنزيل خلفية Android: " + ex.Message, "شاشة الترحيب",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            if (temporary is not null) { try { File.Delete(temporary); } catch { } }
+            sourceButton.IsEnabled = true;
+        }
+    }
+
+    private async void ChooseAndroidWelcomeBackground_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button button && button.Tag is string fileName)
+            await ChooseAndroidWelcomeBackgroundAsync(fileName, button);
+    }
+
     private void ResetWelcomeBackground_Click(object sender, RoutedEventArgs e)
     {
         SaveWelcomePreferences(_welcomePreferences with { BackgroundPath = null });
@@ -2086,6 +2140,18 @@ public partial class MainWindow : Window
         choosePortrait.Click += ChooseWelcomePortrait_Click;
         var removePortrait = new Button { Content = "حذف الصورة", Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(0, 0, 8, 8) };
         removePortrait.Click += RemoveWelcomePortrait_Click;
+        foreach (var preset in new[] { "Abo Adam 1.png", "Abo Adam 2.png", "Abo Adam 3.png" })
+        {
+            var presetButton = new Button
+            {
+                Content = "خلفية " + Path.GetFileNameWithoutExtension(preset),
+                Tag = preset,
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(0, 0, 8, 8)
+            };
+            presetButton.Click += ChooseAndroidWelcomeBackground_Click;
+            artworkButtons.Children.Add(presetButton);
+        }
         artworkButtons.Children.Add(chooseBackground);
         artworkButtons.Children.Add(resetBackground);
         artworkButtons.Children.Add(choosePortrait);
