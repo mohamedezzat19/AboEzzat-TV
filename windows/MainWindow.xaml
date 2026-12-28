@@ -175,6 +175,12 @@
      <!-- Android uses FIT_CENTER: keep the original welcome artwork whole, anchored at the top. -->
      <Image x:Name="WelcomeBackgroundImage" Stretch="Uniform" HorizontalAlignment="Stretch" VerticalAlignment="Top"
             Margin="0,8,0,0" IsHitTestVisible="False"/>
+     <Border x:Name="WelcomePortraitFrame" Width="172" Height="172"
+             HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,92,0,0"
+             Background="#101A35" BorderBrush="#FFD071" BorderThickness="4"
+             CornerRadius="86" ClipToBounds="True" Visibility="Collapsed" Panel.ZIndex="5">
+      <Image x:Name="WelcomePortraitImage" Stretch="UniformToFill"/>
+     </Border>
     </Grid>
     <Grid x:Name="HomeBrandIcon" Width="64" Height="64" HorizontalAlignment="Left" VerticalAlignment="Top"
           Margin="14,12,0,0" Panel.ZIndex="40" IsHitTestVisible="False">

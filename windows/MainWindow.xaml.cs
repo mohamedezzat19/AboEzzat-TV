@@ -87,10 +87,11 @@ public partial class MainWindow : Window
     private sealed record HistoryEntry(string Title, string Url, DateTime PlayedAt);
     private sealed record WelcomePreferences(
         string Brand, string Greeting, string Hint,
-        bool ShowBrand, bool ShowGreeting, bool ShowHint, bool ShowConnectionCard);
+        bool ShowBrand, bool ShowGreeting, bool ShowHint, bool ShowConnectionCard,
+        string? BackgroundPath, string? PortraitPath, bool ShowPortrait, double PortraitSize);
     private WelcomePreferences _welcomePreferences = new(
         "ABO EZZAT • RECEIVER", "أهلاً بك يا أبو عزت", "في انتظار الرابط من جهازك",
-        true, true, true, true);
+        true, true, true, true, null, null, false, 172);
     private string WelcomePreferencesFile => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "AboEzzatTV", "welcome-settings.json");
@@ -146,6 +147,7 @@ public partial class MainWindow : Window
                 WelcomeBackgroundImage.Source = backgroundTask.Result;
             if (iconTask.Result is not null)
                 HomeBrandIconImage.Fill = new ImageBrush(iconTask.Result) { Stretch = Stretch.UniformToFill };
+            ApplyWelcomeArtworkPreferences();
         }
         catch (Exception ex)
         {
@@ -1885,6 +1887,115 @@ public partial class MainWindow : Window
         WelcomeHintText.Visibility = _welcomePreferences.ShowHint && !string.IsNullOrWhiteSpace(_welcomePreferences.Hint)
             ? Visibility.Visible : Visibility.Collapsed;
         InfoPanel.Visibility = _welcomePreferences.ShowConnectionCard ? Visibility.Visible : Visibility.Collapsed;
+        ApplyWelcomeArtworkPreferences();
+    }
+
+    private void ApplyWelcomeArtworkPreferences()
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(_welcomePreferences.BackgroundPath)
+                && File.Exists(_welcomePreferences.BackgroundPath))
+                WelcomeBackgroundImage.Source = DecodeBitmap(_welcomePreferences.BackgroundPath);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Custom welcome background could not be loaded: {ex.Message}");
+        }
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(_welcomePreferences.PortraitPath)
+                && File.Exists(_welcomePreferences.PortraitPath))
+            {
+                WelcomePortraitImage.Source = DecodeBitmap(_welcomePreferences.PortraitPath);
+                double size = Math.Clamp(_welcomePreferences.PortraitSize <= 0 ? 172 : _welcomePreferences.PortraitSize, 96, 280);
+                WelcomePortraitFrame.Width = size;
+                WelcomePortraitFrame.Height = size;
+                WelcomePortraitFrame.CornerRadius = new CornerRadius(size / 2);
+                WelcomePortraitFrame.Visibility = _welcomePreferences.ShowPortrait ? Visibility.Visible : Visibility.Collapsed;
+            }
+            else
+            {
+                WelcomePortraitImage.Source = null;
+                WelcomePortraitFrame.Visibility = Visibility.Collapsed;
+            }
+        }
+        catch (Exception ex)
+        {
+            WelcomePortraitFrame.Visibility = Visibility.Collapsed;
+            System.Diagnostics.Debug.WriteLine($"Custom welcome portrait could not be loaded: {ex.Message}");
+        }
+    }
+
+    private string? CopyWelcomeImageToAssets(string sourcePath, string fileName)
+    {
+        try
+        {
+            var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "AboEzzatTV", "assets");
+            Directory.CreateDirectory(folder);
+            var destination = Path.Combine(folder, fileName);
+            var temporary = destination + ".tmp";
+            var info = new FileInfo(sourcePath);
+            if (!info.Exists || info.Length <= 0 || info.Length > 30L * 1024 * 1024)
+                throw new InvalidDataException("حجم الصورة غير صالح (الحد الأقصى 30 ميجابايت).");
+            _ = DecodeBitmap(sourcePath);
+            File.Copy(sourcePath, temporary, true);
+            _ = DecodeBitmap(temporary);
+            File.Move(temporary, destination, true);
+            return destination;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("تعذر حفظ الصورة: " + ex.Message, "شاشة الترحيب",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return null;
+        }
+    }
+
+    private void ChooseWelcomeBackground_Click(object sender, RoutedEventArgs e)
+    {
+        var picker = new OpenFileDialog
+        {
+            Title = "اختيار خلفية شاشة الترحيب",
+            Filter = "صور|*.png;*.jpg;*.jpeg;*.bmp;*.webp|كل الملفات|*.*",
+            CheckFileExists = true
+        };
+        if (picker.ShowDialog(this) != true) return;
+        var saved = CopyWelcomeImageToAssets(picker.FileName, "welcome_background_custom.img");
+        if (saved is null) return;
+        SaveWelcomePreferences(_welcomePreferences with { BackgroundPath = saved });
+    }
+
+    private void ResetWelcomeBackground_Click(object sender, RoutedEventArgs e)
+    {
+        SaveWelcomePreferences(_welcomePreferences with { BackgroundPath = null });
+        _ = LoadCachedImageAsync(AndroidWelcomeBackgroundUrl, "welcome_background.png")
+            .ContinueWith(task => Dispatcher.Invoke(() =>
+            {
+                if (task.Status == TaskStatus.RanToCompletion && task.Result is not null)
+                    WelcomeBackgroundImage.Source = task.Result;
+            }));
+    }
+
+    private void ChooseWelcomePortrait_Click(object sender, RoutedEventArgs e)
+    {
+        var picker = new OpenFileDialog
+        {
+            Title = "اختيار الصورة الشخصية لشاشة الترحيب",
+            Filter = "صور|*.png;*.jpg;*.jpeg;*.bmp;*.webp|كل الملفات|*.*",
+            CheckFileExists = true
+        };
+        if (picker.ShowDialog(this) != true) return;
+        var saved = CopyWelcomeImageToAssets(picker.FileName, "welcome_portrait_custom.img");
+        if (saved is null) return;
+        SaveWelcomePreferences(_welcomePreferences with { PortraitPath = saved, ShowPortrait = true });
+    }
+
+    private void RemoveWelcomePortrait_Click(object sender, RoutedEventArgs e)
+    {
+        SaveWelcomePreferences(_welcomePreferences with { PortraitPath = null, ShowPortrait = false });
     }
 
     private void SaveWelcomePreferences(WelcomePreferences preferences)
@@ -1904,9 +2015,9 @@ public partial class MainWindow : Window
         {
             Title = "إعدادات شاشة الترحيب والريسيفر",
             Width = 540,
-            Height = 590,
-            MinWidth = 500,
-            MinHeight = 520,
+            Height = 720,
+            MinWidth = 520,
+            MinHeight = 600,
             ResizeMode = ResizeMode.CanResize,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Owner = this,
@@ -1959,6 +2070,30 @@ public partial class MainWindow : Window
         var showGreeting = AddToggle("إظهار رسالة الترحيب", _welcomePreferences.ShowGreeting);
         var showHint = AddToggle("إظهار النص الإرشادي", _welcomePreferences.ShowHint);
         var showCard = AddToggle("إظهار بطاقة حالة الاتصال وعنوان IP", _welcomePreferences.ShowConnectionCard);
+        var showPortrait = AddToggle("إظهار الصورة الشخصية", _welcomePreferences.ShowPortrait);
+        panel.Children.Add(new TextBlock
+        {
+            Text = "الخلفية والصورة الشخصية",
+            FontSize = 17, FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 18, 0, 7)
+        });
+        var artworkButtons = new WrapPanel { Margin = new Thickness(0, 3, 0, 4) };
+        var chooseBackground = new Button { Content = "اختيار خلفية", Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(0, 0, 8, 8) };
+        chooseBackground.Click += ChooseWelcomeBackground_Click;
+        var resetBackground = new Button { Content = "استعادة خلفية Android", Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(0, 0, 8, 8) };
+        resetBackground.Click += ResetWelcomeBackground_Click;
+        var choosePortrait = new Button { Content = "اختيار صورة شخصية", Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(0, 0, 8, 8) };
+        choosePortrait.Click += ChooseWelcomePortrait_Click;
+        var removePortrait = new Button { Content = "حذف الصورة", Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(0, 0, 8, 8) };
+        removePortrait.Click += RemoveWelcomePortrait_Click;
+        artworkButtons.Children.Add(chooseBackground);
+        artworkButtons.Children.Add(resetBackground);
+        artworkButtons.Children.Add(choosePortrait);
+        artworkButtons.Children.Add(removePortrait);
+        panel.Children.Add(artworkButtons);
+        panel.Children.Add(new TextBlock { Text = "حجم الصورة الشخصية", Foreground = new SolidColorBrush(Color.FromRgb(174, 195, 230)), Margin = new Thickness(0, 5, 0, 2) });
+        var portraitSize = new Slider { Minimum = 96, Maximum = 280, Value = Math.Clamp(_welcomePreferences.PortraitSize <= 0 ? 172 : _welcomePreferences.PortraitSize, 96, 280), TickFrequency = 8, IsSnapToTickEnabled = false };
+        panel.Children.Add(portraitSize);
 
         panel.Children.Add(new TextBlock
         {
@@ -1976,7 +2111,9 @@ public partial class MainWindow : Window
                 SaveWelcomePreferences(new WelcomePreferences(
                     brand.Text.Trim(), greeting.Text.Trim(), hint.Text.Trim(),
                     showBrand.IsChecked == true, showGreeting.IsChecked == true,
-                    showHint.IsChecked == true, showCard.IsChecked == true));
+                    showHint.IsChecked == true, showCard.IsChecked == true,
+                    _welcomePreferences.BackgroundPath, _welcomePreferences.PortraitPath,
+                    showPortrait.IsChecked == true, portraitSize.Value));
                 dialog.DialogResult = true;
             }
             catch (Exception ex)
