@@ -25,7 +25,7 @@ static void RunReceiverRequestAuthenticatorTests()
     const string secret = "0123456789abcdef0123456789abcdef01234567890";
     const string clientId = "6a4b8c2d-3e1f-4a5b-9c7d-1234567890ab";
     const string target = "/play?source=cast";
-    byte[] body = Encoding.UTF8.GetBytes("{\\"url\\":\\"https://media.example/video.mp4\\"}");
+    byte[] body = Encoding.UTF8.GetBytes("{\"url\":\"https://media.example/video.mp4\"}");
     long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     string timestamp = now.ToString(System.Globalization.CultureInfo.InvariantCulture);
     string nonce = "nonce-0123456789-abcdef";
@@ -45,7 +45,7 @@ static void RunReceiverRequestAuthenticatorTests()
 
         string tamperNonce = "nonce-9876543210-fedcba";
         string tamperSignature = SignReceiverRequest("POST", target, body, timestamp, tamperNonce, clientId, secret);
-        byte[] alteredBody = Encoding.UTF8.GetBytes("{\\"url\\":\\"https://attacker.example/changed.mp4\\"}");
+        byte[] alteredBody = Encoding.UTF8.GetBytes("{\"url\":\"https://attacker.example/changed.mp4\"}");
         Assert(!authenticator.TryValidate("POST", target, alteredBody, timestamp, tamperNonce,
             tamperSignature, clientId, secret, now, out string tamperError)
             && tamperError == "signature-mismatch",
