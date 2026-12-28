@@ -65,9 +65,9 @@ public sealed class ReceiverRequestAuthenticator
         }
 
         string bodyHash = Base64Url(SHA256.HashData(requestBody));
-        string canonical = method.ToUpperInvariant() + "\n" + pathAndQuery + "\n"
-            + bodyHash + "\n" + timestamp + "\n" + nonce
-            + (string.IsNullOrEmpty(clientId) ? string.Empty : "\n" + clientId);
+        var canonicalParts = new List<string> { method.ToUpperInvariant(), pathAndQuery, bodyHash, timestamp, nonce };
+        if (!string.IsNullOrEmpty(clientId)) canonicalParts.Add(clientId);
+        string canonical = string.Join(((char)10).ToString(), canonicalParts);
 
         byte[] expected;
         using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(pairingSecret)))
