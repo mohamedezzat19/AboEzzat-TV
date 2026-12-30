@@ -56,7 +56,7 @@ public partial class MainWindow : Window
     private long _incomingQueueSessionInvalidationSequence;
     private bool _incomingQueueSessionActive;
     private bool _hasProcessedMediaOperation;
-    private WindowState _savedWindowState = WindowState.Maximized;
+    private WindowState _savedWindowState = WindowState.Normal;
     private readonly DispatcherTimer _imageSlideshowTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly List<Uri> _imagePlaylist = new();
     private int _imageIndex;
@@ -107,6 +107,13 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        // Start in a comfortable window that fits the current work area.
+        // Media playback can still switch to borderless fullscreen on demand.
+        var workArea = SystemParameters.WorkArea;
+        Width = Math.Min(1180, Math.Max(MinWidth, workArea.Width * 0.90));
+        Height = Math.Min(740, Math.Max(MinHeight, workArea.Height * 0.90));
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        WindowState = WindowState.Normal;
         LoadWelcomePreferences();
         ApplyWelcomePreferences();
         AudioPlayer = new VlcAudioPlayback();
