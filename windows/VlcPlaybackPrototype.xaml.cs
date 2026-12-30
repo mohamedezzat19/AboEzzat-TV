@@ -20,6 +20,7 @@ public partial class VlcPlaybackPrototype : UserControl, IDisposable
     private Uri? _source;
     private long _sourceGeneration;
     private long _openedGeneration = -1;
+    private int _hasStartedCurrentSource;
     private double _volume = 0.8;
     private bool _isMuted;
 
@@ -40,10 +41,18 @@ public partial class VlcPlaybackPrototype : UserControl, IDisposable
             Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (generation != Interlocked.Read(ref _sourceGeneration)) return;
-                // LibVLC can deliver EndReached from the previous media after a new
-                // source has already started. Such a late callback must never be
-                // interpreted as the end of the newly active video.
-                if (_mediaPlayer.IsPlaying) return;
+                // Ignore end notifications until this source has actually raised
+                // Playing. This closes the stop->new Play startup window where a
+                // delayed EndReached from the previous source could otherwise win.
+                if (Interlocked.CompareExchange(ref _hasStartedCurrentSource, 0, 1) != 1)
+                    return;
+                // A late EndReached from the previous media can arrive after the
+                // replacement has started; it must not finish the new playback.
+                if (_mediaPlayer.IsPlaying)
+                {
+                    Interlocked.Exchange(ref _hasStartedCurrentSource, 1);
+                    return;
+                }
                 MediaEnded?.Invoke(this, new RoutedEventArgs());
             }));
         };
@@ -141,6 +150,7 @@ public partial class VlcPlaybackPrototype : UserControl, IDisposable
 
     public void Stop()
     {
+        Interlocked.Exchange(ref _hasStartedCurrentSource, 0);
         Interlocked.Increment(ref _sourceGeneration);
         _mediaPlayer.Stop();
         _currentMedia?.Dispose();
@@ -149,6 +159,7 @@ public partial class VlcPlaybackPrototype : UserControl, IDisposable
 
     private void OnMediaPlaying()
     {
+        Interlocked.Exchange(ref _hasStartedCurrentSource, 1);
         long generation = Interlocked.Read(ref _sourceGeneration);
         if (Interlocked.Exchange(ref _openedGeneration, generation) == generation) return;
         Dispatcher.BeginInvoke(new Action(() =>
