@@ -40,6 +40,10 @@ public partial class VlcPlaybackPrototype : UserControl, IDisposable
             Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (generation != Interlocked.Read(ref _sourceGeneration)) return;
+                // LibVLC can deliver EndReached from the previous media after a new
+                // source has already started. Such a late callback must never be
+                // interpreted as the end of the newly active video.
+                if (_mediaPlayer.IsPlaying) return;
                 MediaEnded?.Invoke(this, new RoutedEventArgs());
             }));
         };
