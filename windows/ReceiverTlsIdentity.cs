@@ -94,7 +94,7 @@ public sealed class ReceiverTlsIdentity : IDisposable
         try
         {
             var certificate = new X509Certificate2(pfx, (string?)null,
-                X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable);
+                X509KeyStorageFlags.Exportable);
             DateTime now = DateTime.UtcNow;
             if (certificate.NotBefore.ToUniversalTime() > now || certificate.NotAfter.ToUniversalTime() <= now)
             {
