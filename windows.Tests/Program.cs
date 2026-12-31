@@ -159,11 +159,20 @@ static async Task RunTlsListenerHandshakeTestAsync()
     using var client = new TcpClient();
     await client.ConnectAsync(IPAddress.Loopback, port);
     using var tls = new SslStream(client.GetStream(), false, (_, _, _, _) => true);
-    await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+    try
     {
-        TargetHost = "AboEzzat Receiver Test",
-        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
-    }, CancellationToken.None);
+        await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = "AboEzzat Receiver Test",
+            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+        }, CancellationToken.None);
+    }
+    catch (Exception ex)
+    {
+        await Task.Delay(50);
+        throw new InvalidOperationException(
+            "TLS listener handshake failed. Server parser: " + listener.LastParseError, ex);
+    }
 
     const string rawTarget = "/secure%2Fpath?token=a%2Fb";
     byte[] wire = Encoding.ASCII.GetBytes(
