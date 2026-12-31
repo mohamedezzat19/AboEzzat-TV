@@ -63,9 +63,10 @@ public sealed class ReceiverRequestAuthenticator
         { error = "invalid-client-id"; return false; }
 
         string bodyHash = Base64Url(SHA256.HashData(requestBody));
-        string canonical = string.Join("\n",
-            method.ToUpperInvariant(), pathAndQuery, bodyHash, timestamp, nonce,
-            clientId ?? string.Empty);
+        var canonicalParts = new List<string>
+            { method.ToUpperInvariant(), pathAndQuery, bodyHash, timestamp, nonce };
+        if (!string.IsNullOrEmpty(clientId)) canonicalParts.Add(clientId);
+        string canonical = string.Join("\n", canonicalParts);
         byte[] expected;
         using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(pairingSecret)))
             expected = Encoding.ASCII.GetBytes(Base64Url(hmac.ComputeHash(Encoding.UTF8.GetBytes(canonical))));
