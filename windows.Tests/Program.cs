@@ -144,8 +144,11 @@ static async Task RunTlsListenerHandshakeTestAsync()
     request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
     request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
         new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, true));
-    using X509Certificate2 certificate = request.CreateSelfSigned(
+    using X509Certificate2 generated = request.CreateSelfSigned(
         DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(2));
+    byte[] pfx = generated.Export(X509ContentType.Pkcs12);
+    using X509Certificate2 certificate = new(pfx, (string?)null, X509KeyStorageFlags.Exportable);
+    CryptographicOperations.ZeroMemory(pfx);
 
     using var reservation = new TcpListener(IPAddress.Loopback, 0);
     reservation.Start();
