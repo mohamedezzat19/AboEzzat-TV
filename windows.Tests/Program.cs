@@ -84,6 +84,8 @@ static async Task RunTcpRequestOrderingTestAsync()
         await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
     Assert(newestContext.AcceptSequence == 2,
         "The complete newer request was not delivered while the older client was delayed.");
+    Assert(newestContext.Request.RawTarget == "/?url=https%3A%2F%2Fmedia.example%2Fnew.mp4",
+        "The HTTP parser did not preserve the exact encoded request target for HMAC signing.");
 
     var orderGate = new MediaRequestOrderGate();
     Assert(orderGate.TryAdvance(newestContext.AcceptSequence),
