@@ -14,5 +14,7 @@
     <Compile Include="../windows/ReceiverRequestAuthenticator.cs" Link="ReceiverRequestAuthenticator.cs" />
     <Compile Include="../windows/ReceiverPairingStore.cs" Link="ReceiverPairingStore.cs" />
     <Compile Include="ReceiverPairingStoreTests.cs" />
+    <Compile Include="../windows/ReceiverSecureRoutePolicy.cs" Link="ReceiverSecureRoutePolicy.cs" />
+    <Compile Include="ReceiverSecureRoutePolicyTests.cs" />
   </ItemGroup>
 </Project>
