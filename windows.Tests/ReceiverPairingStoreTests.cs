@@ -80,7 +80,7 @@ internal static class ReceiverPairingStoreTests
             var limited = new ReceiverPairingStore(fullRoot);
             for (int i = 0; i < 24; i++)
             {
-                string id = new Guid(i + 1, 0, 0, new byte[] { 0x8a, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 }).ToString();
+                string id = $"00000000-0000-4000-8000-{i:D12}";
                 string c = limited.CreatePairingCode(now);
                 Check(limited.TryPair(c, id, now, out _, out _), "Client capacity rejected a slot below the limit.");
             }
