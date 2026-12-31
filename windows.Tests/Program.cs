@@ -183,7 +183,13 @@ static async Task RunTlsListenerHandshakeTestAsync()
         $"GET {rawTarget} HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n");
     await tls.WriteAsync(wire);
 
-    TcpHttpListenerContext context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    TcpHttpListenerContext context;
+    try { context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+    catch (Exception ex)
+    {
+        throw new InvalidOperationException(
+            "TLS request was not parsed. Server parser: " + (listener.LastParseError?.ToString() ?? "none"), ex);
+    }
     Assert(context.Request.Url.Scheme == "https", "TLS listener did not mark the request as HTTPS.");
     Assert(context.Request.RawTarget == rawTarget, "TLS listener changed the raw encoded request target.");
     Assert(tls.SslProtocol is SslProtocols.Tls12 or SslProtocols.Tls13,
