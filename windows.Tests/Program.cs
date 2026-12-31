@@ -14,6 +14,7 @@ ReceiverRequestAuthenticatorTests.Run();
 RunPlaybackRequestGateTests();
 await RunTcpRequestOrderingTestAsync();
 await RunTlsListenerHandshakeTestAsync();
+await RunAmbiguousHttpHeaderRejectionTestAsync();
 await TcpAdmissionSaturationTests.RunAsync();
 await RunBoundedPlaylistTestsAsync();
 await RunHeaderAndRangeProxyTestAsync();
@@ -185,6 +186,47 @@ static async Task RunTlsListenerHandshakeTestAsync()
 
     Console.WriteLine("PASS: HTTPS listener completes TLS 1.2/1.3 handshake and serves requests over SslStream.");
     Console.WriteLine("PASS: HTTPS request scheme and exact encoded target survive TLS parsing.");
+}
+
+
+static async Task RunAmbiguousHttpHeaderRejectionTestAsync()
+{
+    using var reservation = new TcpListener(IPAddress.Loopback, 0);
+    reservation.Start();
+    int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+    reservation.Stop();
+
+    using var listener = new TcpHttpListener();
+    listener.Prefixes.Add($"http://+:{port}/");
+    listener.Start();
+
+    async Task SendAsync(long sequence, string headers)
+    {
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        string request = $"GET /probe?seq={sequence} HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\n{headers}Connection: close\\r\\n\\r\\n";
+        await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes(request));
+        await WaitForAcceptedSequenceAsync(listener, sequence);
+    }
+
+    await SendAsync(1, "X-AboEzzat-Time: 100\\r\\nX-AboEzzat-Time: 101\\r\\n");
+    await SendAsync(2, "Content-Length: 0\\r\\nContent-Length: 0\\r\\n");
+    await SendAsync(3, "Transfer-Encoding: chunked\\r\\n");
+
+    using var validClient = new TcpClient();
+    await validClient.ConnectAsync(IPAddress.Loopback, port);
+    await WaitForAcceptedSequenceAsync(listener, 4);
+    await validClient.GetStream().WriteAsync(Encoding.ASCII.GetBytes(
+        $"GET /probe?seq=4 HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n"));
+
+    TcpHttpListenerContext context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(context.AcceptSequence == 4, "An ambiguous request was allowed through ahead of the valid request.");
+    Assert(context.Request.RawTarget == "/probe?seq=4", "Valid request target changed after malformed requests.");
+    context.Response.Close();
+
+    Console.WriteLine("PASS: duplicate Cast authentication headers are rejected.");
+    Console.WriteLine("PASS: duplicate Content-Length headers are rejected.");
+    Console.WriteLine("PASS: unsupported Transfer-Encoding is rejected without blocking later clients.");
 }
 
 static async Task WaitForAcceptedSequenceAsync(TcpHttpListener listener, long expected)
