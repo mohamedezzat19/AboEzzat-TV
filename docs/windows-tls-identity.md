@@ -28,3 +28,6 @@ The client sends these headers: `X-AboEzzat-Time`, `X-AboEzzat-Nonce`, `X-AboEzz
 ## Validation
 
 The Windows test project verifies P-256 key material, fingerprint encoding, and stable certificate identity across reloads on Windows. A successful unit test does not establish end-to-end TLS or Cast compatibility.
+## Local test command
+
+On Windows with .NET 8 installed, run `dotnet run --project windows.Tests/AboEzzatReceiver.Windows.Tests.csproj --configuration Release`. The DPAPI persistence test intentionally skips on non-Windows hosts.
