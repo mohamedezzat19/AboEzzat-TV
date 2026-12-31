@@ -2,6 +2,9 @@ using System.Collections.Specialized;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading.Channels;
 
@@ -30,6 +33,7 @@ internal sealed class TcpHttpListener : IDisposable
             AllowSynchronousContinuations = false
         });
     private TcpListener? _tcp;
+    private readonly X509Certificate2? _serverCertificate;
     private CancellationTokenSource? _lifetime;
     private Task? _acceptTask;
     private Task[] _parserTasks = Array.Empty<Task>();
@@ -39,7 +43,8 @@ internal sealed class TcpHttpListener : IDisposable
     public bool IsListening => _isListening;
     public long LastAcceptedSequence => Interlocked.Read(ref _acceptedSequence);
     private sealed record AcceptedClient(TcpClient Client, long Sequence);
-    public TcpHttpListener() => Prefixes = new PrefixCollection(_prefixes);
+    public TcpHttpListener(X509Certificate2? serverCertificate = null)
+    { _serverCertificate = serverCertificate; Prefixes = new PrefixCollection(_prefixes); }
 
     public void Start()
     {
@@ -48,6 +53,10 @@ internal sealed class TcpHttpListener : IDisposable
             .Replace("://+:", "://0.0.0.0:", StringComparison.OrdinalIgnoreCase)
             .Replace("://*:", "://0.0.0.0:", StringComparison.OrdinalIgnoreCase);
         var prefix = new Uri(normalizedPrefix, UriKind.Absolute);
+        if (prefix.Scheme != Uri.UriSchemeHttp && prefix.Scheme != Uri.UriSchemeHttps)
+            throw new InvalidOperationException("Only HTTP and HTTPS listener prefixes are supported.");
+        if (prefix.Scheme == Uri.UriSchemeHttps && _serverCertificate is null)
+            throw new InvalidOperationException("An HTTPS listener requires a server certificate.");
         _tcp = new TcpListener(IPAddress.Any, prefix.Port);
         _tcp.Start();
         _lifetime = new CancellationTokenSource();
@@ -118,7 +127,7 @@ internal sealed class TcpHttpListener : IDisposable
                 TcpHttpListenerContext? context = null;
                 try
                 {
-                    context = await ReadContextAsync(accepted.Client, accepted.Sequence, token).ConfigureAwait(false);
+                    context = await ReadContextAsync(accepted.Client, accepted.Sequence, token, _serverCertificate).ConfigureAwait(false);
                     await _readyContexts.Writer.WriteAsync(context, token).ConfigureAwait(false);
                     context = null;
                 }
@@ -162,15 +171,27 @@ internal sealed class TcpHttpListener : IDisposable
             char.IsAsciiLetterOrDigit(ch) || "!#$%&'*+-.^_`|~".Contains(ch));
 
     private static async Task<TcpHttpListenerContext> ReadContextAsync(
-        TcpClient client, long acceptSequence, CancellationToken serverToken)
+        TcpClient client, long acceptSequence, CancellationToken serverToken, X509Certificate2? serverCertificate)
     {
         try
         {
             client.NoDelay = true;
-            var stream = client.GetStream();
+            Stream stream = client.GetStream();
             using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
             requestTimeout.CancelAfter(RequestReadTimeout);
             var requestToken = requestTimeout.Token;
+            if (serverCertificate is not null)
+            {
+                var tls = new SslStream(stream, leaveInnerStreamOpen: false);
+                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = serverCertificate,
+                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                    ClientCertificateRequired = false,
+                    CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                }, requestToken).ConfigureAwait(false);
+                stream = tls;
+            }
             var headerBytes = new List<byte>(1024);
             var one = new byte[1];
             while (headerBytes.Count < 32768)
@@ -225,7 +246,8 @@ internal sealed class TcpHttpListener : IDisposable
                 || requestLine[1].StartsWith("//", StringComparison.Ordinal)
                 || requestLine[1].Any(char.IsControl))
                 throw new InvalidDataException("Only origin-form HTTP request targets are accepted.");
-            var uri = new Uri(new Uri($"http://{host}"), requestLine[1]);
+            string scheme = serverCertificate is null ? Uri.UriSchemeHttp : Uri.UriSchemeHttps;
+            var uri = new Uri(new Uri($"{scheme}://{host}"), requestLine[1]);
             var request = new TcpHttpListenerRequest(requestLine[0], requestLine[1], uri, body,
                 headers.TryGetValue("Content-Type", out var ct) ? ct : null);
             return new TcpHttpListenerContext(request, new TcpHttpListenerResponse(client, stream), acceptSequence);
@@ -287,14 +309,14 @@ internal sealed class TcpHttpListenerRequest
 internal sealed class TcpHttpListenerResponse
 {
     private readonly TcpClient _client;
-    private readonly NetworkStream _network;
+    private readonly Stream _transport;
     private bool _closed;
     public int StatusCode { get; set; } = 200;
     public string ContentType { get; set; } = "text/plain; charset=utf-8";
     public long ContentLength64 { get; set; } = -1;
     public Stream OutputStream { get; } = new MemoryStream();
-    internal TcpHttpListenerResponse(TcpClient client, NetworkStream network)
-    { _client = client; _network = network; }
+    internal TcpHttpListenerResponse(TcpClient client, Stream transport)
+    { _client = client; _transport = transport; }
     public void Close()
     {
         if (_closed) return;
@@ -306,11 +328,11 @@ internal sealed class TcpHttpListenerResponse
             { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 404 => "Not Found", _ => "Response" };
             string headers = $"HTTP/1.1 {StatusCode} {reason}\r\nContent-Type: {ContentType}\r\nContent-Length: {body.Length}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
             byte[] head = Encoding.ASCII.GetBytes(headers);
-            _network.Write(head, 0, head.Length);
-            if (body.Length > 0) _network.Write(body, 0, body.Length);
-            _network.Flush();
+            _transport.Write(head, 0, head.Length);
+            if (body.Length > 0) _transport.Write(body, 0, body.Length);
+            _transport.Flush();
         }
         catch { }
-        finally { OutputStream.Dispose(); _network.Dispose(); _client.Dispose(); }
+        finally { OutputStream.Dispose(); _transport.Dispose(); _client.Dispose(); }
     }
 }
