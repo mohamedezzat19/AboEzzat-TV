@@ -11,6 +11,7 @@ using AboEzzatReceiver.Windows;
 
 ReceiverTlsIdentityTests.Run();
 ReceiverRequestAuthenticatorTests.Run();
+ReceiverPairingStoreTests.Run();
 RunPlaybackRequestGateTests();
 await RunTcpRequestOrderingTestAsync();
 await RunTlsListenerHandshakeTestAsync();
