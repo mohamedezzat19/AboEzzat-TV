@@ -28,8 +28,19 @@ public static class ReceiverTlsIdentityTests
                     "Generated TLS certificate subject does not match the Android Receiver identity.");
                 Assert(first.Certificate.NotAfter.ToUniversalTime() > DateTime.UtcNow,
                     "Generated TLS certificate is already expired.");
-                Assert(first.Certificate.GetECDsaPublicKey()?.KeySize == 256,
-                    "Generated TLS certificate is not P-256.");
+                using (var publicKey = first.Certificate.GetECDsaPublicKey())
+                    Assert(publicKey?.KeySize == 256, "Generated TLS certificate is not P-256.");
+                var eku = first.Certificate.Extensions.OfType<X509EnhancedKeyUsageExtension>().FirstOrDefault();
+                Assert(eku?.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == "1.3.6.1.5.5.7.3.1") == true,
+                    "TLS certificate is missing the Server Authentication EKU.");
+                var usage = first.Certificate.Extensions.OfType<X509KeyUsageExtension>().FirstOrDefault();
+                Assert(usage?.KeyUsages.HasFlag(X509KeyUsageFlags.DigitalSignature) == true,
+                    "TLS certificate is missing the DigitalSignature key usage.");
+                Assert(first.Certificate.Extensions.OfType<X509BasicConstraintsExtension>()
+                    .FirstOrDefault()?.CertificateAuthority == false,
+                    "TLS leaf certificate must not be a CA.");
+                Assert(first.Certificate.Extensions.OfType<X509SubjectKeyIdentifierExtension>().Any(),
+                    "TLS certificate is missing its Subject Key Identifier.");
             }
 
             string identityPath = Path.Combine(directory, "receiver-tls-identity.dpapi");
@@ -43,6 +54,13 @@ public static class ReceiverTlsIdentityTests
             Assert(second.Certificate.HasPrivateKey,
                 "Reloaded TLS identity lost its private key.");
 
+            byte[] corruptIdentity = RandomNumberGenerator.GetBytes(64);
+            File.WriteAllBytes(identityPath, corruptIdentity);
+            AssertThrows<CryptographicException>(() => ReceiverTlsIdentity.LoadOrCreate(directory),
+                "A corrupt existing identity must fail closed rather than rotate the certificate.");
+            Assert(File.ReadAllBytes(identityPath).SequenceEqual(corruptIdentity),
+                "A corrupt identity file was unexpectedly overwritten.");
+
             Console.WriteLine("PASS: Windows TLS identity uses P-256 and exposes a 43-character Base64URL SHA-256 pin.");
             Console.WriteLine("PASS: DPAPI-protected TLS identity survives reload without changing its certificate pin.");
         }
@@ -55,5 +73,12 @@ public static class ReceiverTlsIdentityTests
     private static void Assert(bool condition, string message)
     {
         if (!condition) throw new InvalidOperationException(message);
+    }
+
+    private static void AssertThrows<T>(Action action, string message) where T : Exception
+    {
+        try { action(); }
+        catch (T) { return; }
+        throw new InvalidOperationException(message);
     }
 }
