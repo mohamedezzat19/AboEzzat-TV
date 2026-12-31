@@ -24,6 +24,10 @@ public static class ReceiverTlsIdentityTests
                     "TLS certificate fingerprint is not unpadded Base64URL SHA-256.");
                 Assert(first.Certificate.HasPrivateKey,
                     "Generated TLS certificate does not contain its private key.");
+                Assert(first.Certificate.GetNameInfo(X509NameType.SimpleName, false) == "AboEzzat Receiver",
+                    "Generated TLS certificate subject does not match the Android Receiver identity.");
+                Assert(first.Certificate.NotAfter.ToUniversalTime() > DateTime.UtcNow,
+                    "Generated TLS certificate is already expired.");
                 Assert(first.Certificate.GetECDsaPublicKey()?.KeySize == 256,
                     "Generated TLS certificate is not P-256.");
             }
