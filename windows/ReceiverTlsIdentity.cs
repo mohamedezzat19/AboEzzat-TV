@@ -82,19 +82,20 @@ public sealed class ReceiverTlsIdentity : IDisposable
         {
             var certificate = new X509Certificate2(pfx, (string?)null,
                 X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable);
-            certificate.CheckValidity();
+            DateTime now = DateTime.UtcNow;
+            if (certificate.NotBefore.ToUniversalTime() > now || certificate.NotAfter.ToUniversalTime() <= now)
+            {
+                certificate.Dispose();
+                throw new CryptographicException("Stored Receiver identity is outside its validity period.");
+            }
+            using ECDsa? privateKey = certificate.GetECDsaPrivateKey();
+            using ECDsa? publicKey = certificate.GetECDsaPublicKey();
             if (!string.Equals(certificate.GetNameInfo(X509NameType.SimpleName, false),
                     "AboEzzat Receiver", StringComparison.Ordinal)
-                || certificate.GetECDsaPrivateKey() is null)
+                || privateKey?.KeySize != 256 || publicKey?.KeySize != 256)
             {
                 certificate.Dispose();
-                throw new CryptographicException("Stored Receiver identity is not a valid EC signing certificate.");
-            }
-            using ECDsa? publicKey = certificate.GetECDsaPublicKey();
-            if (publicKey?.KeySize != 256)
-            {
-                certificate.Dispose();
-                throw new CryptographicException("Stored Receiver identity must use P-256.");
+                throw new CryptographicException("Stored Receiver identity is not a valid P-256 EC signing certificate.");
             }
             return certificate;
         }
