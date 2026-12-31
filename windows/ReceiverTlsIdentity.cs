@@ -113,6 +113,7 @@ public sealed class ReceiverTlsIdentity : IDisposable
         if (input.Length == 0) throw new CryptographicException("Cannot protect an empty TLS identity.");
         IntPtr inputMemory = Marshal.AllocHGlobal(input.Length);
         IntPtr outputMemory = IntPtr.Zero;
+        int outputBlobLength = 0;
         try
         {
             Marshal.Copy(input, 0, inputMemory, input.Length);
@@ -127,6 +128,7 @@ public sealed class ReceiverTlsIdentity : IDisposable
                 throw new CryptographicException(Marshal.GetLastWin32Error());
 
             outputMemory = outputBlob.Data;
+            outputBlobLength = outputBlob.Length;
             byte[] output = new byte[outputBlob.Length];
             Marshal.Copy(outputBlob.Data, output, 0, output.Length);
             return output;
