@@ -39,8 +39,12 @@ public sealed class ReceiverTlsIdentity : IDisposable
         {
             // Do not silently replace a damaged identity: that would invalidate every paired client pin.
             byte[] protectedPfx = File.ReadAllBytes(path);
-            byte[] pfx = UnprotectForCurrentUser(protectedPfx);
-            return new ReceiverTlsIdentity(ImportAndValidate(pfx));
+            try
+            {
+                byte[] pfx = UnprotectForCurrentUser(protectedPfx);
+                return new ReceiverTlsIdentity(ImportAndValidate(pfx));
+            }
+            finally { CryptographicOperations.ZeroMemory(protectedPfx); }
         }
 
         using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -49,6 +53,10 @@ public sealed class ReceiverTlsIdentity : IDisposable
             new X509BasicConstraintsExtension(false, false, 0, true));
         request.CertificateExtensions.Add(
             new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        request.CertificateExtensions.Add(
+            new X509EnhancedKeyUsageExtension(
+                new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, true));
+        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
         using X509Certificate2 generated = request.CreateSelfSigned(
             DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
 
@@ -91,9 +99,16 @@ public sealed class ReceiverTlsIdentity : IDisposable
             }
             using ECDsa? privateKey = certificate.GetECDsaPrivateKey();
             using ECDsa? publicKey = certificate.GetECDsaPublicKey();
+            var eku = certificate.Extensions.OfType<X509EnhancedKeyUsageExtension>().FirstOrDefault();
+            bool allowsTlsServer = eku?.EnhancedKeyUsages.Cast<Oid>()
+                .Any(oid => oid.Value == "1.3.6.1.5.5.7.3.1") == true;
+            var keyUsage = certificate.Extensions.OfType<X509KeyUsageExtension>().FirstOrDefault();
             if (!string.Equals(certificate.GetNameInfo(X509NameType.SimpleName, false),
                     "AboEzzat Receiver", StringComparison.Ordinal)
-                || privateKey?.KeySize != 256 || publicKey?.KeySize != 256)
+                || privateKey?.KeySize != 256 || publicKey?.KeySize != 256
+                || !allowsTlsServer
+                || keyUsage?.KeyUsages.HasFlag(X509KeyUsageFlags.DigitalSignature) != true
+                || certificate.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault()?.CertificateAuthority != false)
             {
                 certificate.Dispose();
                 throw new CryptographicException("Stored Receiver identity is not a valid P-256 EC signing certificate.");
@@ -136,8 +151,18 @@ public sealed class ReceiverTlsIdentity : IDisposable
         }
         finally
         {
-            Marshal.FreeHGlobal(inputMemory);
-            if (outputMemory != IntPtr.Zero) LocalFree(outputMemory);
+            // DPAPI input/output may contain the exported private-key PFX.
+            try
+            {
+                Marshal.Copy(new byte[input.Length], 0, inputMemory, input.Length);
+                if (outputMemory != IntPtr.Zero && outputBlobLength > 0)
+                    Marshal.Copy(new byte[outputBlobLength], 0, outputMemory, outputBlobLength);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(inputMemory);
+                if (outputMemory != IntPtr.Zero) LocalFree(outputMemory);
+            }
         }
     }
 
