@@ -232,21 +232,23 @@ static async Task RunAmbiguousHttpHeaderRejectionTestAsync()
     await SendAsync(1, "X-AboEzzat-Time: 100\r\nX-AboEzzat-Time: 101\r\n");
     await SendAsync(2, "Content-Length: 0\r\nContent-Length: 0\r\n");
     await SendAsync(3, "Transfer-Encoding: chunked\r\n");
+    await SendAsync(4, "Host: attacker.example\r\n");
 
     using var validClient = new TcpClient();
     await validClient.ConnectAsync(IPAddress.Loopback, port);
-    await WaitForAcceptedSequenceAsync(listener, 4);
+    await WaitForAcceptedSequenceAsync(listener, 5);
     await validClient.GetStream().WriteAsync(Encoding.ASCII.GetBytes(
-        $"GET /probe?seq=4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        $"GET /probe?seq=5 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
 
     TcpHttpListenerContext context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
-    Assert(context.AcceptSequence == 4, "An ambiguous request was allowed through ahead of the valid request.");
-    Assert(context.Request.RawTarget == "/probe?seq=4", "Valid request target changed after malformed requests.");
+    Assert(context.AcceptSequence == 5, "An ambiguous request was allowed through ahead of the valid request.");
+    Assert(context.Request.RawTarget == "/probe?seq=5", "Valid request target changed after malformed requests.");
     context.Response.Close();
 
     Console.WriteLine("PASS: duplicate Cast authentication headers are rejected.");
     Console.WriteLine("PASS: duplicate Content-Length headers are rejected.");
     Console.WriteLine("PASS: unsupported Transfer-Encoding is rejected without blocking later clients.");
+    Console.WriteLine("PASS: duplicate Host headers are rejected.");
 }
 
 static async Task WaitForAcceptedSequenceAsync(TcpHttpListener listener, long expected)
