@@ -59,8 +59,9 @@ internal static class ReceiverPairingStoreTests
                 && expiryError == "pairing-code-expired", "Expired pairing code was accepted.");
 
             string lockCode = reloaded.CreatePairingCode(now);
+            string wrongCode = lockCode == "00000000" ? "00000001" : "00000000";
             for (int i = 0; i < 5; i++)
-                Check(!reloaded.TryPair("00000000", clientA, now.AddSeconds(i), out _, out _),
+                Check(!reloaded.TryPair(wrongCode, clientA, now.AddSeconds(i), out _, out _),
                     "Incorrect pairing code was accepted.");
             Check(!reloaded.TryPair(lockCode, clientA, now.AddSeconds(6), out _, out string lockError)
                 && lockError == "pairing-attempt-limit", "Five failed attempts did not lock the code.");
