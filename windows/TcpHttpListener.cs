@@ -325,8 +325,14 @@ internal sealed class TcpHttpListenerResponse
         {
             var body = ((MemoryStream)OutputStream).ToArray();
             string reason = StatusCode switch
-            { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 404 => "Not Found", _ => "Response" };
-            string headers = $"HTTP/1.1 {StatusCode} {reason}\r\nContent-Type: {ContentType}\r\nContent-Length: {body.Length}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
+            {
+                200 => "OK", 204 => "No Content", 400 => "Bad Request",
+                401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+                413 => "Payload Too Large", 429 => "Too Many Requests",
+                500 => "Internal Server Error", 503 => "Service Unavailable",
+                _ => "Response"
+            };
+            string headers = $"HTTP/1.1 {StatusCode} {reason}\r\nContent-Type: {ContentType}\r\nContent-Length: {body.Length}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-AboEzzat-Time, X-AboEzzat-Nonce, X-AboEzzat-Signature, X-AboEzzat-Client\r\nConnection: close\r\n\r\n";
             byte[] head = Encoding.ASCII.GetBytes(headers);
             _transport.Write(head, 0, head.Length);
             if (body.Length > 0) _transport.Write(body, 0, body.Length);
