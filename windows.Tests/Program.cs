@@ -182,6 +182,7 @@ static async Task RunTlsListenerHandshakeTestAsync()
     byte[] wire = Encoding.ASCII.GetBytes(
         $"GET {rawTarget} HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n");
     await tls.WriteAsync(wire);
+    await tls.FlushAsync();
 
     TcpHttpListenerContext context;
     try { context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
