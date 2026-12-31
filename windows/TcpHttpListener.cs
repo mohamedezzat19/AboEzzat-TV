@@ -42,6 +42,7 @@ internal sealed class TcpHttpListener : IDisposable
     public PrefixCollection Prefixes { get; }
     public bool IsListening => _isListening;
     public long LastAcceptedSequence => Interlocked.Read(ref _acceptedSequence);
+    internal Exception? LastParseError { get; private set; }
     private sealed record AcceptedClient(TcpClient Client, long Sequence);
     public TcpHttpListener(X509Certificate2? serverCertificate = null)
     { _serverCertificate = serverCertificate; Prefixes = new PrefixCollection(_prefixes); }
@@ -139,6 +140,7 @@ internal sealed class TcpHttpListener : IDisposable
                 }
                 catch (Exception ex)
                 {
+                    LastParseError = ex;
                     try { context?.Response.Close(); } catch { }
                     accepted.Client.Dispose();
                     System.Diagnostics.Debug.WriteLine(
