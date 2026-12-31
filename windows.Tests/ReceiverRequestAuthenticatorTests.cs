@@ -63,6 +63,11 @@ internal static class ReceiverRequestAuthenticatorTests
             Check(!auth.TryValidate("P OST", "/queue", body, fresh.Time, fresh.Nonce,
                 fresh.Signature, client, secret, now, out _), "invalid HTTP method token rejected", ref passed);
 
+            var legacy = Sign("POST", "/play", body, now, "nonce_legacy_123456789", secret, null);
+            Check(auth.TryValidate("POST", "/play", body, legacy.Time, legacy.Nonce,
+                legacy.Signature, null, secret, now, out _),
+                "legacy Android HMAC format without optional client ID accepted", ref passed);
+
             var persistent = Sign("POST", "/play", body, now, "nonce_persist_123456789", secret, client);
             Check(auth.TryValidate("POST", "/play", body, persistent.Time, persistent.Nonce,
                 persistent.Signature, client, secret, now, out _), "second unique request accepted", ref passed);
@@ -87,11 +92,13 @@ internal static class ReceiverRequestAuthenticatorTests
     }
 
     private static (string Time, string Nonce, string Signature) Sign(
-        string method, string target, byte[] body, long time, string nonce, string secret, string client)
+        string method, string target, byte[] body, long time, string nonce, string secret, string? client)
     {
         string timestamp = time.ToString(System.Globalization.CultureInfo.InvariantCulture);
         string bodyHash = Convert.ToBase64String(SHA256.HashData(body)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-        string canonical = string.Join("\n", method.ToUpperInvariant(), target, bodyHash, timestamp, nonce, client);
+        var parts = new List<string> { method.ToUpperInvariant(), target, bodyHash, timestamp, nonce };
+        if (!string.IsNullOrEmpty(client)) parts.Add(client);
+        string canonical = string.Join("\n", parts);
         using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
         string signature = Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(canonical)))
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
