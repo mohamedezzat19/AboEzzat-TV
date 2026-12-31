@@ -61,27 +61,31 @@ public sealed class ReceiverTlsIdentity : IDisposable
             DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
 
         byte[] exportedPfx = generated.Export(X509ContentType.Pkcs12);
-        byte[] protectedBytes = ProtectForCurrentUser(exportedPfx);
-        string temporaryPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllBytes(temporaryPath, protectedBytes);
-            File.Move(temporaryPath, path, overwrite: false);
-        }
-        catch (IOException) when (File.Exists(path))
-        {
-            // Another app instance won the first-run race; load its stable identity.
-            if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
-            CryptographicOperations.ZeroMemory(exportedPfx);
-            return new ReceiverTlsIdentity(ImportAndValidate(UnprotectForCurrentUser(File.ReadAllBytes(path))));
-        }
-        finally
-        {
-            if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
-            CryptographicOperations.ZeroMemory(protectedBytes);
-        }
+            byte[] protectedBytes = ProtectForCurrentUser(exportedPfx);
+            string temporaryPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllBytes(temporaryPath, protectedBytes);
+                File.Move(temporaryPath, path, overwrite: false);
+            }
+            catch (IOException) when (File.Exists(path))
+            {
+                // Another app instance won the first-run race; load its stable identity.
+                if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+                byte[] winnerProtected = File.ReadAllBytes(path);
+                try { return new ReceiverTlsIdentity(ImportAndValidate(UnprotectForCurrentUser(winnerProtected))); }
+                finally { CryptographicOperations.ZeroMemory(winnerProtected); }
+            }
+            finally
+            {
+                if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+                CryptographicOperations.ZeroMemory(protectedBytes);
+            }
 
-        try { return new ReceiverTlsIdentity(ImportAndValidate(exportedPfx)); }
+            return new ReceiverTlsIdentity(ImportAndValidate(exportedPfx));
+        }
         finally { CryptographicOperations.ZeroMemory(exportedPfx); }
     }
 
