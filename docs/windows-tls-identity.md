@@ -31,3 +31,22 @@ The Windows test project verifies P-256 key material, fingerprint encoding, and 
 ## Local test command
 
 On Windows with .NET 8 installed, run `dotnet run --project windows.Tests/AboEzzatReceiver.Windows.Tests.csproj --configuration Release`. The DPAPI persistence test intentionally skips on non-Windows hosts.
+
+
+## HMAC authenticator implementation
+
+`windows/ReceiverRequestAuthenticator.cs` now implements the Cast request-signing contract as a standalone security component. It is intentionally not wired into the legacy HTTP playback listener yet; the existing listener still accepts unauthenticated HTTP and must not be described as secure Cast transport.
+
+The authenticator:
+- Hashes the exact request body with SHA-256 and encodes it as unpadded Base64URL.
+- Signs the newline-separated method, exact path-and-query, body hash, timestamp, nonce, and optional client ID using HMAC-SHA256 with the UTF-8 pairing secret.
+- Uses fixed-time signature comparison and the Android 90-second clock-skew window.
+- Rejects malformed HTTP methods, unsafe request targets, malformed Base64URL headers, invalid client UUIDs, and bodies over 1 MiB.
+- Stores accepted nonces atomically and durably so replay attempts remain rejected after a process restart.
+- Fails closed if the replay store is corrupt, full, or cannot be written.
+
+The test suite exercises valid signatures, body/method/path/client tampering, malformed headers, time-window violations, replay rejection, restart persistence, nonce expiry, and the legacy no-client-ID canonical format.
+
+## Remaining integration work
+
+Before current AboEzzat Cast can connect, the Windows app still needs a TLS-only control listener on the expected port, a QR pairing screen and `POST /pair` handler, per-client secret persistence, exact raw-target preservation from the HTTP parser, authenticated `/play`, `/queue`, `/share/chunk`, and `/share/finish` routing, and end-to-end tests using a pinned certificate. Do not change the Android or Cast repositories to work around missing Windows support.
