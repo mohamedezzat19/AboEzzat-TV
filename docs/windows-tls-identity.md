@@ -4,7 +4,7 @@ The Windows Receiver branch stores one stable P-256 EC certificate per Windows u
 
 - Certificate subject: `CN=AboEzzat Receiver`.
 - Certificate fingerprint: SHA-256 of the complete DER certificate, encoded as unpadded Base64URL (43 characters).
-- Private-key storage: PKCS#12 bytes protected with Windows DPAPI using the current-user scope.
+- Private-key storage: PKCS#12 bytes protected with Windows DPAPI using the current-user scope; while active, the certificate is imported into a temporary Windows user key container so Schannel can use it, and the key is released when the certificate is disposed.
 - Storage location: `%LOCALAPPDATA%\AboEzzatReceiver\receiver-tls-identity.dpapi`.
 - A missing identity is generated once. A damaged, expired, or undecryptable existing identity fails closed; it is not silently replaced because that would invalidate every paired Cast client's certificate pin.
 
