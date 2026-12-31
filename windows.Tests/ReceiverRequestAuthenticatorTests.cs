@@ -10,7 +10,7 @@ internal static class ReceiverRequestAuthenticatorTests
         Directory.CreateDirectory(root);
         string store = Path.Combine(root, "replay.json");
         const long now = 1_800_000_000_000;
-        const string secret = "0123456789abcdefghijklmnopqrstuv-ABCDEFG";
+        string secret = Base64Url(Enumerable.Range(0, 32).Select(i => (byte)i).ToArray());
         const string client = "123e4567-e89b-42d3-a456-426614174000";
         byte[] body = Encoding.UTF8.GetBytes("{\"url\":\"https://media.example/video.mp4\"}");
         int passed = 0;
@@ -97,6 +97,9 @@ internal static class ReceiverRequestAuthenticatorTests
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
         return (timestamp, nonce, signature);
     }
+
+    private static string Base64Url(byte[] value)
+        => Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     private static void Check(bool condition, string name, ref int passed)
     {
