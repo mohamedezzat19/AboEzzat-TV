@@ -128,7 +128,7 @@ public sealed class ReceiverPairingStore
             {
                 State previous = CloneState(_state);
                 secret = _state.LegacySecret;
-                ClearPairingCode();
+                ClearPairingCode(resetAttempts: true);
                 try { PersistState(); }
                 catch
                 {
@@ -158,7 +158,7 @@ public sealed class ReceiverPairingStore
             else
                 _state.Clients[clientId] = secret;
 
-            ClearPairingCode();
+            ClearPairingCode(resetAttempts: true);
             try { PersistState(); }
             catch
             {
@@ -225,11 +225,11 @@ public sealed class ReceiverPairingStore
         Clients = new Dictionary<string, string>(source.Clients, StringComparer.OrdinalIgnoreCase)
     };
 
-    private void ClearPairingCode()
+    private void ClearPairingCode(bool resetAttempts = false)
     {
         _state.PairingCodeHash = null;
         _state.PairingCodeExpiresAt = 0;
-        _state.FailedAttempts = 0;
+        if (resetAttempts) _state.FailedAttempts = 0;
     }
 
     private State LoadState()
