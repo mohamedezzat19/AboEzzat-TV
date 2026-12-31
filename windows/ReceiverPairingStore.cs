@@ -126,9 +126,17 @@ public sealed class ReceiverPairingStore
 
             if (string.IsNullOrEmpty(clientId) && !string.IsNullOrEmpty(_state.LegacySecret))
             {
+                State previous = CloneState(_state);
                 secret = _state.LegacySecret;
                 ClearPairingCode();
-                PersistState();
+                try { PersistState(); }
+                catch
+                {
+                    _state = previous;
+                    secret = string.Empty;
+                    error = "pairing-state-unavailable";
+                    return false;
+                }
                 error = string.Empty;
                 return true;
             }
@@ -140,6 +148,7 @@ public sealed class ReceiverPairingStore
                 return false;
             }
 
+            State previousState = CloneState(_state);
             byte[] secretBytes = RandomNumberGenerator.GetBytes(32);
             try { secret = ToBase64Url(secretBytes); }
             finally { CryptographicOperations.ZeroMemory(secretBytes); }
@@ -153,11 +162,10 @@ public sealed class ReceiverPairingStore
             try { PersistState(); }
             catch
             {
-                if (string.IsNullOrEmpty(clientId)) _state.LegacySecret = null;
-                else _state.Clients.Remove(clientId);
+                _state = previousState;
                 secret = string.Empty;
                 error = "pairing-state-unavailable";
-                throw;
+                return false;
             }
 
             error = string.Empty;
@@ -207,6 +215,15 @@ public sealed class ReceiverPairingStore
     {
         get { lock (_sync) return !string.IsNullOrEmpty(_state.LegacySecret); }
     }
+
+    private static State CloneState(State source) => new()
+    {
+        PairingCodeHash = source.PairingCodeHash,
+        PairingCodeExpiresAt = source.PairingCodeExpiresAt,
+        FailedAttempts = source.FailedAttempts,
+        LegacySecret = source.LegacySecret,
+        Clients = new Dictionary<string, string>(source.Clients, StringComparer.OrdinalIgnoreCase)
+    };
 
     private void ClearPairingCode()
     {
