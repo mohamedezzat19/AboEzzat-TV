@@ -10,5 +10,6 @@
     <Compile Include="../windows/TcpHttpListener.cs" Link="TcpHttpListener.cs" />
     <Compile Include="../windows/MediaRequestOrderGate.cs" Link="MediaRequestOrderGate.cs" />
     <Compile Include="../windows/PlaybackRequestGate.cs" Link="PlaybackRequestGate.cs" />
+    <Compile Include="../windows/ReceiverRequestAuthenticator.cs" Link="ReceiverRequestAuthenticator.cs" />
   </ItemGroup>
 </Project>
