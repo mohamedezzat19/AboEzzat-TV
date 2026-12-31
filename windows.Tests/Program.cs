@@ -180,7 +180,7 @@ static async Task RunTlsListenerHandshakeTestAsync()
 
     const string rawTarget = "/secure%2Fpath?token=a%2Fb";
     byte[] wire = Encoding.ASCII.GetBytes(
-        $"GET {rawTarget} HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n");
+        $"GET {rawTarget} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     await tls.WriteAsync(wire);
     await tls.FlushAsync();
 
@@ -224,20 +224,20 @@ static async Task RunAmbiguousHttpHeaderRejectionTestAsync()
     {
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port);
-        string request = $"GET /probe?seq={sequence} HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\n{headers}Connection: close\\r\\n\\r\\n";
+        string request = $"GET /probe?seq={sequence} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Connection: close\r\n\r\n";
         await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes(request));
         await WaitForAcceptedSequenceAsync(listener, sequence);
     }
 
-    await SendAsync(1, "X-AboEzzat-Time: 100\\r\\nX-AboEzzat-Time: 101\\r\\n");
-    await SendAsync(2, "Content-Length: 0\\r\\nContent-Length: 0\\r\\n");
-    await SendAsync(3, "Transfer-Encoding: chunked\\r\\n");
+    await SendAsync(1, "X-AboEzzat-Time: 100\r\nX-AboEzzat-Time: 101\r\n");
+    await SendAsync(2, "Content-Length: 0\r\nContent-Length: 0\r\n");
+    await SendAsync(3, "Transfer-Encoding: chunked\r\n");
 
     using var validClient = new TcpClient();
     await validClient.ConnectAsync(IPAddress.Loopback, port);
     await WaitForAcceptedSequenceAsync(listener, 4);
     await validClient.GetStream().WriteAsync(Encoding.ASCII.GetBytes(
-        $"GET /probe?seq=4 HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n"));
+        $"GET /probe?seq=4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
 
     TcpHttpListenerContext context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
     Assert(context.AcceptSequence == 4, "An ambiguous request was allowed through ahead of the valid request.");
