@@ -6,6 +6,7 @@ using System.Text;
 using AboEzzatReceiver.Windows;
 
 ReceiverTlsIdentityTests.Run();
+ReceiverRequestAuthenticatorTests.Run();
 RunPlaybackRequestGateTests();
 await RunTcpRequestOrderingTestAsync();
 await TcpAdmissionSaturationTests.RunAsync();
