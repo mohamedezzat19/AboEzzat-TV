@@ -219,7 +219,8 @@ internal sealed class TcpHttpListener : IDisposable
                 if (colon <= 0) continue;
                 string name = line[..colon].Trim();
                 string value = line[(colon + 1)..].Trim();
-                bool securityHeader = name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
+                bool securityHeader = name.Equals("Host", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
                     || name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
                     || name.StartsWith("X-AboEzzat-", StringComparison.OrdinalIgnoreCase);
                 if (securityHeader && headers.ContainsKey(name))
