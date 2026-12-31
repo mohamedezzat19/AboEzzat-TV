@@ -30,6 +30,7 @@ public sealed class ReceiverPairingStore
 
     private sealed class State
     {
+        public State() { }
         public string? PairingCodeHash { get; set; }
         public long PairingCodeExpiresAt { get; set; }
         public int FailedAttempts { get; set; }
