@@ -2,6 +2,10 @@ using System.IO;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using AboEzzatReceiver.Windows;
 
@@ -9,6 +13,7 @@ ReceiverTlsIdentityTests.Run();
 ReceiverRequestAuthenticatorTests.Run();
 RunPlaybackRequestGateTests();
 await RunTcpRequestOrderingTestAsync();
+await RunTlsListenerHandshakeTestAsync();
 await TcpAdmissionSaturationTests.RunAsync();
 await RunBoundedPlaylistTestsAsync();
 await RunHeaderAndRangeProxyTestAsync();
@@ -127,6 +132,59 @@ static async Task RunTcpRequestOrderingTestAsync()
     Console.WriteLine("PASS: newer TCP request is delivered while an older client is still sending headers.");
     Console.WriteLine("PASS: delayed older media request cannot replace a newer request.");
     Console.WriteLine("PASS: newer stop command invalidates the previously current media operation.");
+}
+
+
+static async Task RunTlsListenerHandshakeTestAsync()
+{
+    using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    var request = new CertificateRequest("CN=AboEzzat Receiver Test", key, HashAlgorithmName.SHA256);
+    request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+    request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+    request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+        new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, true));
+    using X509Certificate2 certificate = request.CreateSelfSigned(
+        DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(2));
+
+    using var reservation = new TcpListener(IPAddress.Loopback, 0);
+    reservation.Start();
+    int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+    reservation.Stop();
+
+    using var listener = new TcpHttpListener(certificate);
+    listener.Prefixes.Add($"https://+:{port}/");
+    listener.Start();
+
+    using var client = new TcpClient();
+    await client.ConnectAsync(IPAddress.Loopback, port);
+    using var tls = new SslStream(client.GetStream(), false, (_, _, _, _) => true);
+    await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+    {
+        TargetHost = "AboEzzat Receiver Test",
+        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+    }, CancellationToken.None);
+
+    const string rawTarget = "/secure%2Fpath?token=a%2Fb";
+    byte[] wire = Encoding.ASCII.GetBytes(
+        $"GET {rawTarget} HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n");
+    await tls.WriteAsync(wire);
+
+    TcpHttpListenerContext context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(context.Request.Url.Scheme == "https", "TLS listener did not mark the request as HTTPS.");
+    Assert(context.Request.RawTarget == rawTarget, "TLS listener changed the raw encoded request target.");
+    Assert(tls.SslProtocol is SslProtocols.Tls12 or SslProtocols.Tls13,
+        "TLS listener negotiated an unsupported protocol.");
+    context.Response.StatusCode = 204;
+    context.Response.Close();
+
+    byte[] response = new byte[512];
+    int read = await tls.ReadAsync(response.AsMemory(), new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
+    string responseText = Encoding.ASCII.GetString(response, 0, read);
+    Assert(responseText.StartsWith("HTTP/1.1 204 No Content", StringComparison.Ordinal),
+        "TLS listener did not return its HTTP response through the encrypted stream.");
+
+    Console.WriteLine("PASS: HTTPS listener completes TLS 1.2/1.3 handshake and serves requests over SslStream.");
+    Console.WriteLine("PASS: HTTPS request scheme and exact encoded target survive TLS parsing.");
 }
 
 static async Task WaitForAcceptedSequenceAsync(TcpHttpListener listener, long expected)
