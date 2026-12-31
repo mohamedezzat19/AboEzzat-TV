@@ -50,3 +50,10 @@ The test suite exercises valid signatures, body/method/path/client tampering, ma
 ## Remaining integration work
 
 Before current AboEzzat Cast can connect, the Windows app still needs a TLS-only control listener on the expected port, a QR pairing screen and `POST /pair` handler, per-client secret persistence, exact raw-target preservation from the HTTP parser, authenticated `/play`, `/queue`, `/share/chunk`, and `/share/finish` routing, and end-to-end tests using a pinned certificate. Do not change the Android or Cast repositories to work around missing Windows support.
+
+
+## TLS listener primitive
+
+`TcpHttpListener` now supports an optional server certificate. When supplied, it accepts HTTPS using TLS 1.2 or TLS 1.3 through `SslStream`, keeps the raw origin-form request target for signature canonicalization, and writes responses over the encrypted stream. The default constructor remains plain HTTP for the existing legacy receiver path.
+
+The HTTPS mode has an end-to-end local handshake test. It is not yet enabled by `MainWindow`; the app still starts its legacy HTTP listener. The next integration change must add the secure control listener without breaking the existing DLNA/browser compatibility path, then route pairing and signed endpoints only through HTTPS.
