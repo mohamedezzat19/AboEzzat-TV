@@ -157,6 +157,10 @@ internal sealed class TcpHttpListener : IDisposable
         return await _readyContexts.Reader.ReadAsync(_lifetime.Token).ConfigureAwait(false);
     }
 
+    private static bool IsHttpToken(string value)
+        => !string.IsNullOrEmpty(value) && value.All(ch =>
+            char.IsAsciiLetterOrDigit(ch) || "!#$%&'*+-.^_`|~".Contains(ch));
+
     private static async Task<TcpHttpListenerContext> ReadContextAsync(
         TcpClient client, long acceptSequence, CancellationToken serverToken)
     {
@@ -182,16 +186,29 @@ internal sealed class TcpHttpListener : IDisposable
             string headerText = Encoding.ASCII.GetString(headerBytes.ToArray());
             var lines = headerText.Split("\r\n", StringSplitOptions.None);
             var requestLine = lines[0].Split(' ', 3);
-            if (requestLine.Length < 2) throw new InvalidDataException("Invalid HTTP request line.");
+            if (requestLine.Length != 3 || !IsHttpToken(requestLine[0])
+                || (requestLine[2] != "HTTP/1.1" && requestLine[2] != "HTTP/1.0"))
+                throw new InvalidDataException("Invalid HTTP request line.");
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var line in lines.Skip(1))
             {
                 int colon = line.IndexOf(':');
-                if (colon > 0) headers[line[..colon].Trim()] = line[(colon + 1)..].Trim();
+                if (colon <= 0) continue;
+                string name = line[..colon].Trim();
+                string value = line[(colon + 1)..].Trim();
+                bool securityHeader = name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
+                    || name.StartsWith("X-AboEzzat-", StringComparison.OrdinalIgnoreCase);
+                if (securityHeader && headers.ContainsKey(name))
+                    throw new InvalidDataException("Duplicate security-sensitive HTTP header.");
+                headers[name] = value;
             }
+            if (headers.ContainsKey("Transfer-Encoding"))
+                throw new InvalidDataException("Transfer-Encoding is not supported.");
             int contentLength = 0;
             if (headers.TryGetValue("Content-Length", out var length)
-                && (!int.TryParse(length, out contentLength) || contentLength < 0 || contentLength > 1_048_576))
+                && (length.Length == 0 || length.Any(ch => ch is < '0' or > '9')
+                    || !int.TryParse(length, out contentLength) || contentLength < 0 || contentLength > 1_048_576))
                 throw new InvalidDataException("Invalid HTTP content length.");
             var body = new byte[contentLength];
             int offset = 0;
@@ -204,8 +221,12 @@ internal sealed class TcpHttpListener : IDisposable
             }
             string host = headers.TryGetValue("Host", out var h)
                 ? h : $"127.0.0.1:{((IPEndPoint)client.Client.LocalEndPoint!).Port}";
+            if (requestLine[1].Length == 0 || requestLine[1][0] != '/'
+                || requestLine[1].StartsWith("//", StringComparison.Ordinal)
+                || requestLine[1].Any(char.IsControl))
+                throw new InvalidDataException("Only origin-form HTTP request targets are accepted.");
             var uri = new Uri(new Uri($"http://{host}"), requestLine[1]);
-            var request = new TcpHttpListenerRequest(requestLine[0], uri, body,
+            var request = new TcpHttpListenerRequest(requestLine[0], requestLine[1], uri, body,
                 headers.TryGetValue("Content-Type", out var ct) ? ct : null);
             return new TcpHttpListenerContext(request, new TcpHttpListenerResponse(client, stream), acceptSequence);
         }
@@ -245,12 +266,13 @@ internal sealed class TcpHttpListenerRequest
 {
     public string HttpMethod { get; }
     public Uri Url { get; }
+    public string RawTarget { get; }
     public Stream InputStream { get; }
     public Encoding ContentEncoding { get; } = Encoding.UTF8;
     public NameValueCollection QueryString { get; } = new();
-    internal TcpHttpListenerRequest(string method, Uri url, byte[] body, string? contentType)
+    internal TcpHttpListenerRequest(string method, string rawTarget, Uri url, byte[] body, string? contentType)
     {
-        HttpMethod = method; Url = url; InputStream = new MemoryStream(body, writable: false);
+        HttpMethod = method; RawTarget = rawTarget; Url = url; InputStream = new MemoryStream(body, writable: false);
         foreach (var pair in url.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             var parts = pair.Split('=', 2);
