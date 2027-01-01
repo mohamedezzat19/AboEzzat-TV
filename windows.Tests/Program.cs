@@ -96,7 +96,7 @@ static async Task RunPlaybackRequestGateTestsAsync()
     Assert(committed == 4, "Unexpected callback count in generation ordering tests.");
 
     Console.WriteLine("PASS: playback generation gate rejects stale video/image commits and atomically serializes source attachment against newer requests.");
-    Console.WriteLine("PASS: 27 playback gate assertions cover invalidation, zero/negative tokens, repeated requests, and concurrent commit ordering.");
+    Console.WriteLine("PASS: 32 playback gate assertions cover invalidation, zero/negative tokens, repeated requests, and concurrent commit ordering.");
 }
 
 static async Task RunTcpRequestOrderingTestAsync()
