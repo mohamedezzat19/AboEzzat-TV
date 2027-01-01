@@ -284,7 +284,7 @@ static async Task RunTlsListenerHandshakeTestAsync()
         "TLS listener did not return its HTTP response through the encrypted stream.");
 
     Console.WriteLine("PASS: HTTPS listener completes TLS 1.2/1.3 handshake and serves requests over SslStream.");
-    Console.WriteLine("PASS: 20 TLS metadata assertions preserve raw target, signed headers, JSON bytes, query compatibility, and secure transport state.");
+    Console.WriteLine("PASS: 19 TLS metadata assertions preserve raw target, signed headers, JSON bytes, query compatibility, and secure transport state.");
 }
 
 static async Task RunAmbiguousHttpHeaderRejectionTestAsync()
