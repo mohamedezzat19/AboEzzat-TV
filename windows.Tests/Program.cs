@@ -222,10 +222,23 @@ static async Task RunTlsListenerHandshakeTestAsync()
             "TLS listener handshake failed. Server parser: " + (listener.LastParseError?.ToString() ?? "none"), ex);
     }
 
-    const string rawTarget = "/secure%2Fpath?token=a%2Fb";
-    byte[] wire = Encoding.ASCII.GetBytes(
-        $"GET {rawTarget} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    await tls.WriteAsync(wire);
+    const string rawTarget = "/play?source=cast%2Fmobile&token=a%2Fb";
+    const string bodyText = "{\"url\":\"https://media.example/new.mp4\",\"command\":\"play\"}";
+    byte[] body = Encoding.UTF8.GetBytes(bodyText);
+    string nonce = "0123456789abcdef0123456789abcdef";
+    string signature = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklm";
+    string wireHeaders =
+        $"POST {rawTarget} HTTP/1.1\r\n" +
+        $"Host: 127.0.0.1:{port}\r\n" +
+        "Content-Type: application/json; charset=utf-8\r\n" +
+        $"Content-Length: {body.Length}\r\n" +
+        "X-AboEzzat-Time: 1798850000000\r\n" +
+        $"X-AboEzzat-Nonce: {nonce}\r\n" +
+        $"X-AboEzzat-Signature: {signature}\r\n" +
+        "X-AboEzzat-Client: 123e4567-e89b-12d3-a456-426614174000\r\n" +
+        "Connection: close\r\n\r\n";
+    await tls.WriteAsync(Encoding.ASCII.GetBytes(wireHeaders));
+    await tls.WriteAsync(body);
     await tls.FlushAsync();
 
     TcpHttpListenerContext context;
@@ -235,13 +248,35 @@ static async Task RunTlsListenerHandshakeTestAsync()
         throw new InvalidOperationException(
             "TLS request was not parsed. Server parser: " + (listener.LastParseError?.ToString() ?? "none"), ex);
     }
+
     Assert(context.Request.Url.Scheme == "https", "TLS listener did not mark the request as HTTPS.");
+    Assert(context.Request.IsSecure, "TLS request security flag was not set.");
+    Assert(context.Request.HttpMethod == "POST", "TLS parser changed the HTTP method.");
     Assert(context.Request.RawTarget == rawTarget, "TLS listener changed the raw encoded request target.");
+    Assert(context.Request.RawTarget.Contains("%2F", StringComparison.Ordinal), "Encoded slash was normalized.");
+    Assert(context.Request.RawTarget.Contains("token=a%2Fb", StringComparison.Ordinal), "Encoded query value was normalized.");
+    Assert(context.Request.ContentType == "application/json; charset=utf-8", "Content-Type metadata was lost.");
+    Assert(context.Request.Headers.TryGetValue("X-AboEzzat-Time", out var timestamp)
+        && timestamp == "1798850000000", "Signed timestamp header was not preserved.");
+    Assert(context.Request.Headers.TryGetValue("X-AboEzzat-Nonce", out var parsedNonce)
+        && parsedNonce == nonce, "Signed nonce header was not preserved.");
+    Assert(context.Request.Headers.TryGetValue("X-AboEzzat-Signature", out var parsedSignature)
+        && parsedSignature == signature, "HMAC signature header was not preserved.");
+    Assert(context.Request.Headers.TryGetValue("X-AboEzzat-Client", out var clientId)
+        && clientId == "123e4567-e89b-12d3-a456-426614174000", "Client identity header was not preserved.");
+    Assert(context.Request.Headers.TryGetValue("Host", out var host) && host == $"127.0.0.1:{port}",
+        "Host header was not preserved.");
+    Assert(context.Request.Body.Length == body.Length, "Raw request body length changed.");
+    Assert(context.Request.Body.Span.SequenceEqual(body), "Raw request body bytes changed.");
+    using (var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8, leaveOpen: true))
+        Assert(await reader.ReadToEndAsync() == bodyText, "Compatibility InputStream no longer exposes the request body.");
+    Assert(context.Request.QueryString["source"] == "cast/mobile", "Decoded query string compatibility changed.");
+    Assert(context.Request.QueryString["token"] == "a/b", "Decoded query parameter compatibility changed.");
     Assert(tls.SslProtocol is SslProtocols.Tls12 or SslProtocols.Tls13,
         "TLS listener negotiated an unsupported protocol.");
+
     context.Response.StatusCode = 204;
     context.Response.Close();
-
     byte[] response = new byte[512];
     int read = await tls.ReadAsync(response.AsMemory(), new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
     string responseText = Encoding.ASCII.GetString(response, 0, read);
@@ -249,9 +284,8 @@ static async Task RunTlsListenerHandshakeTestAsync()
         "TLS listener did not return its HTTP response through the encrypted stream.");
 
     Console.WriteLine("PASS: HTTPS listener completes TLS 1.2/1.3 handshake and serves requests over SslStream.");
-    Console.WriteLine("PASS: HTTPS request scheme and exact encoded target survive TLS parsing.");
+    Console.WriteLine("PASS: 20 TLS metadata assertions preserve raw target, signed headers, JSON bytes, query compatibility, and secure transport state.");
 }
-
 
 static async Task RunAmbiguousHttpHeaderRejectionTestAsync()
 {
