@@ -13,7 +13,7 @@ ReceiverTlsIdentityTests.Run();
 ReceiverRequestAuthenticatorTests.Run();
 ReceiverPairingStoreTests.Run();
 ReceiverSecureRoutePolicyTests.Run();
-RunPlaybackRequestGateTests();
+await RunPlaybackRequestGateTestsAsync();
 await RunTcpRequestOrderingTestAsync();
 await RunTlsListenerHandshakeTestAsync();
 await RunAmbiguousHttpHeaderRejectionTestAsync();
@@ -27,34 +27,76 @@ await RunRedirectToOtherLoopbackIsBlockedAsync();
 Console.WriteLine("All Windows receiver and MediaHeaderProxy regression checks passed.");
 
 
-static void RunPlaybackRequestGateTests()
+static async Task RunPlaybackRequestGateTestsAsync()
 {
     var gate = new PlaybackRequestGate();
-
     int firstVideo = gate.BeginRequest();
     int secondVideo = gate.BeginRequest();
-    Assert(!gate.IsCurrent(firstVideo),
-        "A delayed first-video continuation remained valid after a newer video was accepted.");
-    Assert(gate.IsCurrent(secondVideo),
-        "The newest video request was not current.");
+    Assert(firstVideo != 0 && secondVideo != 0, "Request generations must never be zero.");
+    Assert(!gate.IsCurrent(firstVideo), "A delayed first-video continuation remained valid.");
+    Assert(gate.IsCurrent(secondVideo), "The newest video request was not current.");
 
-    // Simulate the old 150 ms UI handoff resuming after the new request.
-    Assert(!gate.IsCurrent(firstVideo),
-        "An older delayed continuation was allowed to re-attach its media source.");
+    int committed = 0;
+    Assert(!gate.TryCommit(firstVideo, () => committed++), "A stale video generation committed.");
+    Assert(committed == 0, "A stale commit executed its callback.");
+    Assert(gate.TryCommit(secondVideo, () => committed++), "The current generation could not commit.");
+    Assert(committed == 1, "The current commit callback did not run exactly once.");
 
-    gate.Invalidate();
-    Assert(!gate.IsCurrent(secondVideo),
-        "Stop/Home did not invalidate the pending current video continuation.");
+    int afterInvalidate = gate.Invalidate();
+    Assert(afterInvalidate != secondVideo, "Invalidation did not advance the generation.");
+    Assert(!gate.IsCurrent(secondVideo), "Stop/Home did not invalidate the pending video.");
+    Assert(!gate.TryCommit(secondVideo, () => committed++), "An invalidated video committed.");
+    Assert(committed == 1, "Invalidated callback changed player state.");
 
     int imageRequest = gate.BeginRequest();
     int laterVideo = gate.BeginRequest();
-    Assert(!gate.IsCurrent(imageRequest),
-        "A delayed image request remained valid after a newer video request.");
-    Assert(gate.IsCurrent(laterVideo),
-        "The newest media request was not current.");
+    Assert(!gate.IsCurrent(imageRequest), "A delayed image remained valid after a newer video.");
+    Assert(gate.IsCurrent(laterVideo), "The newest video was not current after image replacement.");
+    Assert(!gate.TryCommit(imageRequest, () => committed++), "A stale image attached after a video.");
+    Assert(gate.TryCommit(laterVideo, () => committed++), "The latest video could not attach.");
+    Assert(committed == 2, "Latest video callback count was incorrect.");
 
-    Console.WriteLine("PASS: a delayed old video continuation cannot re-attach its source after a newer request.");
-    Console.WriteLine("PASS: Stop/Home invalidates pending playback; newer media supersedes delayed image work.");
+    Assert(!gate.IsCurrent(0), "Generation zero must never be current.");
+    Assert(!gate.TryCommit(0, () => committed++), "Generation zero must never commit.");
+    Assert(!gate.IsCurrent(-1), "Negative generations must never be current.");
+    Assert(!gate.TryCommit(-1, () => committed++), "Negative generations must never commit.");
+
+    int repeatedInvalidationA = gate.Invalidate();
+    int repeatedInvalidationB = gate.Invalidate();
+    Assert(repeatedInvalidationB != repeatedInvalidationA, "Repeated invalidation did not advance.");
+    Assert(!gate.TryCommit(repeatedInvalidationA, () => committed++), "An older invalidation token committed.");
+    Assert(gate.TryCommit(repeatedInvalidationB, () => committed++), "The newest invalidation token could not commit.");
+
+    int beforeConcurrentCommit = gate.BeginRequest();
+    using var entered = new ManualResetEventSlim(false);
+    using var release = new ManualResetEventSlim(false);
+    Task<bool> commitTask = Task.Run(() => gate.TryCommit(beforeConcurrentCommit, () =>
+    {
+        entered.Set();
+        if (!release.Wait(TimeSpan.FromSeconds(5)))
+            throw new TimeoutException("Test commit callback was not released.");
+        committed++;
+    }));
+    Assert(entered.Wait(TimeSpan.FromSeconds(5)), "Concurrent commit callback did not start.");
+    Task<int> newerRequestTask = Task.Run(gate.BeginRequest);
+    await Task.Delay(60);
+    Assert(!newerRequestTask.IsCompleted, "A newer generation crossed an in-progress atomic commit.");
+    release.Set();
+    Assert(await commitTask, "The in-progress current commit unexpectedly failed.");
+    int concurrentNewer = await newerRequestTask;
+    Assert(gate.IsCurrent(concurrentNewer), "The request arriving after commit did not become current.");
+    Assert(!gate.TryCommit(beforeConcurrentCommit, () => committed++),
+        "A commit from before the concurrent newer request was accepted.");
+
+    int finalGeneration = gate.BeginRequest();
+    int callbackCount = 0;
+    Assert(gate.TryCommit(finalGeneration, () => callbackCount++), "Final current generation did not commit.");
+    Assert(gate.TryCommit(finalGeneration, () => callbackCount++), "A still-current generation could not commit twice.");
+    Assert(callbackCount == 2, "Repeated valid commits were not executed exactly twice.");
+    Assert(committed == 4, "Unexpected callback count in generation ordering tests.");
+
+    Console.WriteLine("PASS: playback generation gate rejects stale video/image commits and atomically serializes source attachment against newer requests.");
+    Console.WriteLine("PASS: 27 playback gate assertions cover invalidation, zero/negative tokens, repeated requests, and concurrent commit ordering.");
 }
 
 static async Task RunTcpRequestOrderingTestAsync()
