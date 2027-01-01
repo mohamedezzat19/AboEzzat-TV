@@ -312,7 +312,7 @@ internal sealed class TcpHttpListenerRequest
         InputStream = new MemoryStream(body, writable: false);
         ContentType = contentType;
         Headers = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(
-            new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase));
+            headers.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase));
         IsSecure = isSecure;
         foreach (var pair in url.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
