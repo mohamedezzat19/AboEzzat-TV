@@ -1257,12 +1257,16 @@ public partial class MainWindow : Window
         VideoPlayer.Visibility = Visibility.Visible;
         await Task.Delay(150);
         // A newer Cast request may have arrived while the old source was clearing.
-        if (!_playbackRequestGate.IsCurrent(requestVersion)
-            || !string.Equals(_currentVideoUrl, uri.AbsoluteUri, StringComparison.OrdinalIgnoreCase))
-            return;
-        VideoPlayer.Source = playbackUri;
-        VideoPlayer.Position = TimeSpan.Zero;
-        VideoPlayer.Play();
+        // Atomically validate and attach. Without TryCommit, a newer request
+        // could invalidate this generation after IsCurrent() but before Source=.
+        _playbackRequestGate.TryCommit(requestVersion, () =>
+        {
+            if (!string.Equals(_currentVideoUrl, uri.AbsoluteUri, StringComparison.OrdinalIgnoreCase))
+                return;
+            VideoPlayer.Source = playbackUri;
+            VideoPlayer.Position = TimeSpan.Zero;
+            VideoPlayer.Play();
+        });
     }
 
     private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -1819,9 +1823,12 @@ public partial class MainWindow : Window
             bitmap.StreamSource = stream;
             bitmap.EndInit();
             bitmap.Freeze();
-            if (!_playbackRequestGate.IsCurrent(imageRequestVersion)) return;
-            ReceivedImage.Source = bitmap;
-            ReceivedImage.Visibility = Visibility.Visible;
+            // Commit the downloaded image only while this request still owns playback.
+            if (!_playbackRequestGate.TryCommit(imageRequestVersion, () =>
+            {
+                ReceivedImage.Source = bitmap;
+                ReceivedImage.Visibility = Visibility.Visible;
+            })) return;
         }
         catch (Exception ex)
         {
