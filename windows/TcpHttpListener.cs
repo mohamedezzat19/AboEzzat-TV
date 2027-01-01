@@ -252,7 +252,8 @@ internal sealed class TcpHttpListener : IDisposable
             string scheme = serverCertificate is null ? Uri.UriSchemeHttp : Uri.UriSchemeHttps;
             var uri = new Uri(new Uri($"{scheme}://{host}"), requestLine[1]);
             var request = new TcpHttpListenerRequest(requestLine[0], requestLine[1], uri, body,
-                headers.TryGetValue("Content-Type", out var ct) ? ct : null);
+                headers.TryGetValue("Content-Type", out var ct) ? ct : null, headers,
+                serverCertificate is not null);
             return new TcpHttpListenerContext(request, new TcpHttpListenerResponse(client, stream), acceptSequence);
         }
         catch { client.Dispose(); throw; }
@@ -291,13 +292,28 @@ internal sealed class TcpHttpListenerRequest
 {
     public string HttpMethod { get; }
     public Uri Url { get; }
+    // Keep the exact origin-form target for HMAC canonicalization. Never rebuild it from Uri.
     public string RawTarget { get; }
     public Stream InputStream { get; }
     public Encoding ContentEncoding { get; } = Encoding.UTF8;
     public NameValueCollection QueryString { get; } = new();
-    internal TcpHttpListenerRequest(string method, string rawTarget, Uri url, byte[] body, string? contentType)
+    public IReadOnlyDictionary<string, string> Headers { get; }
+    public ReadOnlyMemory<byte> Body { get; }
+    public string? ContentType { get; }
+    public bool IsSecure { get; }
+
+    internal TcpHttpListenerRequest(string method, string rawTarget, Uri url, byte[] body,
+        string? contentType, IReadOnlyDictionary<string, string> headers, bool isSecure)
     {
-        HttpMethod = method; RawTarget = rawTarget; Url = url; InputStream = new MemoryStream(body, writable: false);
+        HttpMethod = method;
+        RawTarget = rawTarget;
+        Url = url;
+        Body = body.ToArray();
+        InputStream = new MemoryStream(body, writable: false);
+        ContentType = contentType;
+        Headers = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(
+            new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase));
+        IsSecure = isSecure;
         foreach (var pair in url.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             var parts = pair.Split('=', 2);
@@ -306,6 +322,7 @@ internal sealed class TcpHttpListenerRequest
             QueryString.Add(key, value);
         }
     }
+
     private static string Decode(string value) => Uri.UnescapeDataString(value.Replace("+", " "));
 }
 
