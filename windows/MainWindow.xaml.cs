@@ -107,13 +107,21 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        // Start in a comfortable window that fits the current work area.
-        // Media playback can still switch to borderless fullscreen on demand.
+        // Restore the user's last comfortable window placement when possible.
+        // First launch uses a work-area-aware default; playback fullscreen remains separate.
         var workArea = SystemParameters.WorkArea;
+        MinWidth = Math.Min(900, Math.Max(420, workArea.Width * 0.55));
+        MinHeight = Math.Min(600, Math.Max(320, workArea.Height * 0.55));
         Width = Math.Min(1180, Math.Max(MinWidth, workArea.Width * 0.90));
         Height = Math.Min(740, Math.Max(MinHeight, workArea.Height * 0.90));
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         WindowState = WindowState.Normal;
+        WindowPlacementStore.Restore(this);
+        Closing += (_, _) =>
+        {
+            // Do not persist the temporary borderless fullscreen geometry.
+            if (!_isFullscreen) WindowPlacementStore.Save(this);
+        };
         LoadWelcomePreferences();
         ApplyWelcomePreferences();
         AudioPlayer = new VlcAudioPlayback();
