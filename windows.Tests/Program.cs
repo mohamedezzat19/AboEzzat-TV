@@ -13,6 +13,7 @@ ReceiverTlsIdentityTests.Run();
 ReceiverRequestAuthenticatorTests.Run();
 ReceiverPairingStoreTests.Run();
 ReceiverSecureRoutePolicyTests.Run();
+RunSecureRoutePolicyIntegrationTests();
 await RunPlaybackRequestGateTestsAsync();
 await RunTcpRequestOrderingTestAsync();
 await RunTlsListenerHandshakeTestAsync();
@@ -26,6 +27,45 @@ await RunRedirectToOtherLoopbackIsBlockedAsync();
 
 Console.WriteLine("All Windows receiver and MediaHeaderProxy regression checks passed.");
 
+
+static void RunSecureRoutePolicyIntegrationTests()
+{
+    Assert(ReceiverSecureRoutePolicy.TryClassify("GET", "/?command=status", null, 0,
+        out var statusKind, out var statusLimit, out var statusError)
+        && statusKind == ReceiverSecureRouteKind.Diagnostics && statusLimit == 0 && statusError.Length == 0,
+        "Pinned status probe route was not accepted.");
+    Assert(ReceiverSecureRoutePolicy.TryClassify("GET", "/?command=ping", null, 0,
+        out var pingKind, out _, out _) && pingKind == ReceiverSecureRouteKind.Diagnostics,
+        "Pinned ping route was not accepted.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("GET", "/?command=status&url=https://evil.test", null, 0,
+        out _, out _, out _), "Status route accepted extra query parameters.");
+    Assert(ReceiverSecureRoutePolicy.TryClassify("POST", "/pair", "application/json; charset=utf-8", 64,
+        out var pairKind, out var pairLimit, out _) && pairKind == ReceiverSecureRouteKind.Pairing
+        && pairLimit == 1024, "Android-compatible POST /pair was rejected.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/pair?code=12345678", "application/json", 64,
+        out _, out _, out _), "Pairing code was accepted in the URL.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/pair", "text/plain", 64,
+        out _, out _, out _), "Pairing accepted a non-JSON content type.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/pair", "application/json", 1025,
+        out _, out _, out _), "Pairing accepted an oversized payload.");
+    Assert(ReceiverSecureRoutePolicy.TryClassify("POST", "/play", "application/json", 65536,
+        out var playKind, out var playLimit, out _) && playKind == ReceiverSecureRouteKind.AuthenticatedCommand
+        && playLimit == 65536, "Authenticated /play boundary was rejected.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/play", "application/json", 65537,
+        out _, out _, out _), "Authenticated /play accepted an oversized payload.");
+    Assert(ReceiverSecureRoutePolicy.TryClassify("POST", "/queue", "application/json", 524288,
+        out var queueKind, out var queueLimit, out _) && queueKind == ReceiverSecureRouteKind.AuthenticatedCommand
+        && queueLimit == 524288, "Authenticated /queue boundary was rejected.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/queue", "application/json", 524289,
+        out _, out _, out _), "Authenticated /queue accepted an oversized payload.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("DELETE", "/play", "application/json", 0,
+        out _, out _, out _), "Unsupported HTTP method was accepted.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "//pair", "application/json", 20,
+        out _, out _, out _), "Network-path request target was accepted.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/play#fragment", "application/json", 20,
+        out _, out _, out _), "Fragment-bearing request target was accepted.");
+    Console.WriteLine("PASS: 14 secure Cast route-policy assertions cover pairing, status, methods, canonical paths, and body limits.");
+}
 
 static async Task RunPlaybackRequestGateTestsAsync()
 {
