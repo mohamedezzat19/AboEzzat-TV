@@ -390,6 +390,116 @@ public partial class MainWindow : Window
         return false;
     }
 
+    private async Task HandleQueueBatchRequestAsync(TcpHttpListenerContext ctx)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(ctx.Request.Body);
+            var root = document.RootElement;
+            string mode = root.TryGetProperty("mode", out var modeValue)
+                ? (modeValue.GetString() ?? "replace").Trim().ToLowerInvariant() : "replace";
+            if (mode is not ("replace" or "append")
+                || !root.TryGetProperty("items", out var items)
+                || items.ValueKind != JsonValueKind.Array
+                || items.GetArrayLength() is < 1 or > MaxIncomingQueueItems)
+            {
+                await WriteReceiverResponseAsync(ctx, 400,
+                    "{\"error\":\"invalid-queue-payload\"}", "application/json; charset=utf-8");
+                return;
+            }
+
+            var parsedItems = new List<IncomingQueueItem>();
+            foreach (var item in items.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object
+                    || !item.TryGetProperty("url", out var urlValue)
+                    || urlValue.ValueKind != JsonValueKind.String
+                    || !IsHttpUrl(urlValue.GetString()))
+                {
+                    await WriteReceiverResponseAsync(ctx, 400,
+                        "{\"error\":\"invalid-queue-item\"}", "application/json; charset=utf-8");
+                    return;
+                }
+                string url = urlValue.GetString()!;
+                string? audio = item.TryGetProperty("audio", out var audioValue)
+                    && audioValue.ValueKind == JsonValueKind.String ? audioValue.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(audio) && !IsHttpUrl(audio))
+                {
+                    await WriteReceiverResponseAsync(ctx, 400,
+                        "{\"error\":\"invalid-queue-audio\"}", "application/json; charset=utf-8");
+                    return;
+                }
+                var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (item.TryGetProperty("headers", out var headerObject)
+                    && headerObject.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var header in headerObject.EnumerateObject())
+                    {
+                        if (header.Value.ValueKind != JsonValueKind.String) continue;
+                        string value = header.Value.GetString() ?? string.Empty;
+                        if (header.Name.Length is > 0 and <= 128 && value.Length <= 8192
+                            && !value.Contains('\r') && !value.Contains('\n'))
+                            headers[header.Name] = value;
+                    }
+                }
+                parsedItems.Add(new IncomingQueueItem(ctx.AcceptSequence, url, audio, headers));
+            }
+
+            bool accepted = false;
+            Dispatcher.Invoke(() =>
+            {
+                lock (_mediaOperationSync)
+                {
+                    if (mode == "append")
+                    {
+                        if (!_incomingQueueSessionActive
+                            || _incomingQueue.Count + parsedItems.Count > MaxIncomingQueueItems)
+                            return;
+                        _incomingQueue.AddRange(parsedItems);
+                        _incomingQueueItemCount = _incomingQueue.Count;
+                        accepted = true;
+                        return;
+                    }
+
+                    if (!_mediaOperationOrder.TryAdvance(ctx.AcceptSequence)) return;
+                    _hasProcessedMediaOperation = true;
+                    _incomingQueueSessionActive = true;
+                    _incomingQueueSessionStartSequence = ctx.AcceptSequence;
+                    _incomingQueueSessionInvalidationSequence = Math.Max(
+                        _incomingQueueSessionInvalidationSequence, ctx.AcceptSequence - 1);
+                    _pendingIncomingQueue.Clear();
+                    _incomingQueue.Clear();
+                    _incomingQueue.AddRange(parsedItems);
+                    _incomingQueueIndex = 0;
+                    _incomingQueueItemCount = parsedItems.Count;
+                    accepted = true;
+                }
+
+                if (accepted)
+                {
+                    _playbackRequestGate.Invalidate();
+                    var first = parsedItems[0];
+                    ReceiveMedia(first.VideoUrl, first.AudioUrl, first.Headers);
+                }
+            });
+
+            await WriteReceiverResponseAsync(ctx, accepted ? 200 : 409,
+                accepted ? "{\"accepted\":true}" : "{\"error\":\"queue-session-unavailable\"}",
+                "application/json; charset=utf-8");
+        }
+        catch (JsonException)
+        {
+            await WriteReceiverResponseAsync(ctx, 400,
+                "{\"error\":\"invalid-json\"}", "application/json; charset=utf-8");
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Queue batch rejected: {ex}");
+            await WriteReceiverResponseAsync(ctx, 400,
+                "{\"error\":\"queue-processing-failed\"}", "application/json; charset=utf-8");
+        }
+    }
+
     private static async Task WriteReceiverResponseAsync(TcpHttpListenerContext ctx, int status,
         string body, string contentType)
     {
@@ -468,6 +578,12 @@ public partial class MainWindow : Window
             if (await HandleSecureCastRequestAsync(ctx)) return;
             var request = ctx.Request;
             if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase)
+                && request.Url.AbsolutePath.Equals("/queue", StringComparison.Ordinal))
+            {
+                await HandleQueueBatchRequestAsync(ctx);
+                return;
+            }
+            if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase)
                 && request.Url?.AbsolutePath.Equals("/play", StringComparison.OrdinalIgnoreCase) == true)
             {
                 using var reader = new StreamReader(request.InputStream, request.ContentEncoding);
@@ -527,7 +643,19 @@ public partial class MainWindow : Window
             string contentType = "text/plain; charset=utf-8";
             if (command == "status")
             {
-                responseText = "{\"extracting\":false,\"attempt\":0,\"status\":\"ready\",\"message\":\"Windows Receiver ready\"}";
+                bool videoActive = VideoPlayer.Source is not null
+                    && VideoPlayer.Visibility == Visibility.Visible && !_isPaused;
+                bool imageActive = ReceivedImage.Source is not null
+                    && ReceivedImage.Visibility == Visibility.Visible;
+                bool mediaActive = videoActive || imageActive;
+                string mediaType = imageActive ? "image" : videoActive ? "video" : "none";
+                long stateUpdatedAt = mediaActive ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : 0;
+                responseText = JsonSerializer.Serialize(new
+                {
+                    extracting = false, attempt = 0, status = "ready",
+                    message = "Windows Receiver ready", mediaActive, mediaType,
+                    mediaStateUpdatedAt = stateUpdatedAt
+                });
                 contentType = "application/json; charset=utf-8";
             }
 
