@@ -1218,7 +1218,7 @@ public partial class MainWindow : Window
 
     private async void PlayVideo(Uri uri, IReadOnlyDictionary<string, string>? headers = null, Uri? separateAudio = null)
     {
-        int requestVersion = _playbackRequestGate.BeginRequest();
+        long requestVersion = _playbackRequestGate.BeginRequest();
         StopAudioDeck();
         _pendingSeparateAudio = separateAudio;
         _pendingAudioHeaders = headers;
