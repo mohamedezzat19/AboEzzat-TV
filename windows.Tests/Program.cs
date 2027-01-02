@@ -2,11 +2,22 @@ using System.IO;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using AboEzzatReceiver.Windows;
 
-RunPlaybackRequestGateTests();
+ReceiverTlsIdentityTests.Run();
+ReceiverRequestAuthenticatorTests.Run();
+ReceiverPairingStoreTests.Run();
+ReceiverSecureRoutePolicyTests.Run();
+RunSecureRoutePolicyIntegrationTests();
+await RunPlaybackRequestGateTestsAsync();
 await RunTcpRequestOrderingTestAsync();
+await RunTlsListenerHandshakeTestAsync();
+await RunAmbiguousHttpHeaderRejectionTestAsync();
 await TcpAdmissionSaturationTests.RunAsync();
 await RunBoundedPlaylistTestsAsync();
 await RunHeaderAndRangeProxyTestAsync();
@@ -17,34 +28,115 @@ await RunRedirectToOtherLoopbackIsBlockedAsync();
 Console.WriteLine("All Windows receiver and MediaHeaderProxy regression checks passed.");
 
 
-static void RunPlaybackRequestGateTests()
+static void RunSecureRoutePolicyIntegrationTests()
+{
+    Assert(ReceiverSecureRoutePolicy.TryClassify("GET", "/?command=status", null, 0,
+        out var statusKind, out var statusLimit, out var statusError)
+        && statusKind == ReceiverSecureRouteKind.Diagnostics && statusLimit == 0 && statusError.Length == 0,
+        "Pinned status probe route was not accepted.");
+    Assert(ReceiverSecureRoutePolicy.TryClassify("GET", "/?command=ping", null, 0,
+        out var pingKind, out _, out _) && pingKind == ReceiverSecureRouteKind.Diagnostics,
+        "Pinned ping route was not accepted.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("GET", "/?command=status&url=https://evil.test", null, 0,
+        out _, out _, out _), "Status route accepted extra query parameters.");
+    Assert(ReceiverSecureRoutePolicy.TryClassify("POST", "/pair", "application/json; charset=utf-8", 64,
+        out var pairKind, out var pairLimit, out _) && pairKind == ReceiverSecureRouteKind.Pairing
+        && pairLimit == 1024, "Android-compatible POST /pair was rejected.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/pair?code=12345678", "application/json", 64,
+        out _, out _, out _), "Pairing code was accepted in the URL.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/pair", "text/plain", 64,
+        out _, out _, out _), "Pairing accepted a non-JSON content type.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/pair", "application/json", 1025,
+        out _, out _, out _), "Pairing accepted an oversized payload.");
+    Assert(ReceiverSecureRoutePolicy.TryClassify("POST", "/play", "application/json", 65536,
+        out var playKind, out var playLimit, out _) && playKind == ReceiverSecureRouteKind.AuthenticatedCommand
+        && playLimit == 65536, "Authenticated /play boundary was rejected.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/play", "application/json", 65537,
+        out _, out _, out _), "Authenticated /play accepted an oversized payload.");
+    Assert(ReceiverSecureRoutePolicy.TryClassify("POST", "/queue", "application/json", 524288,
+        out var queueKind, out var queueLimit, out _) && queueKind == ReceiverSecureRouteKind.AuthenticatedCommand
+        && queueLimit == 524288, "Authenticated /queue boundary was rejected.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/queue", "application/json", 524289,
+        out _, out _, out _), "Authenticated /queue accepted an oversized payload.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("DELETE", "/play", "application/json", 0,
+        out _, out _, out _), "Unsupported HTTP method was accepted.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "//pair", "application/json", 20,
+        out _, out _, out _), "Network-path request target was accepted.");
+    Assert(!ReceiverSecureRoutePolicy.TryClassify("POST", "/play#fragment", "application/json", 20,
+        out _, out _, out _), "Fragment-bearing request target was accepted.");
+    Console.WriteLine("PASS: 14 secure Cast route-policy assertions cover pairing, status, methods, canonical paths, and body limits.");
+}
+
+static async Task RunPlaybackRequestGateTestsAsync()
 {
     var gate = new PlaybackRequestGate();
-
     int firstVideo = gate.BeginRequest();
     int secondVideo = gate.BeginRequest();
-    Assert(!gate.IsCurrent(firstVideo),
-        "A delayed first-video continuation remained valid after a newer video was accepted.");
-    Assert(gate.IsCurrent(secondVideo),
-        "The newest video request was not current.");
+    Assert(firstVideo != 0 && secondVideo != 0, "Request generations must never be zero.");
+    Assert(!gate.IsCurrent(firstVideo), "A delayed first-video continuation remained valid.");
+    Assert(gate.IsCurrent(secondVideo), "The newest video request was not current.");
 
-    // Simulate the old 150 ms UI handoff resuming after the new request.
-    Assert(!gate.IsCurrent(firstVideo),
-        "An older delayed continuation was allowed to re-attach its media source.");
+    int committed = 0;
+    Assert(!gate.TryCommit(firstVideo, () => committed++), "A stale video generation committed.");
+    Assert(committed == 0, "A stale commit executed its callback.");
+    Assert(gate.TryCommit(secondVideo, () => committed++), "The current generation could not commit.");
+    Assert(committed == 1, "The current commit callback did not run exactly once.");
 
-    gate.Invalidate();
-    Assert(!gate.IsCurrent(secondVideo),
-        "Stop/Home did not invalidate the pending current video continuation.");
+    int afterInvalidate = gate.Invalidate();
+    Assert(afterInvalidate != secondVideo, "Invalidation did not advance the generation.");
+    Assert(!gate.IsCurrent(secondVideo), "Stop/Home did not invalidate the pending video.");
+    Assert(!gate.TryCommit(secondVideo, () => committed++), "An invalidated video committed.");
+    Assert(committed == 1, "Invalidated callback changed player state.");
 
     int imageRequest = gate.BeginRequest();
     int laterVideo = gate.BeginRequest();
-    Assert(!gate.IsCurrent(imageRequest),
-        "A delayed image request remained valid after a newer video request.");
-    Assert(gate.IsCurrent(laterVideo),
-        "The newest media request was not current.");
+    Assert(!gate.IsCurrent(imageRequest), "A delayed image remained valid after a newer video.");
+    Assert(gate.IsCurrent(laterVideo), "The newest video was not current after image replacement.");
+    Assert(!gate.TryCommit(imageRequest, () => committed++), "A stale image attached after a video.");
+    Assert(gate.TryCommit(laterVideo, () => committed++), "The latest video could not attach.");
+    Assert(committed == 2, "Latest video callback count was incorrect.");
 
-    Console.WriteLine("PASS: a delayed old video continuation cannot re-attach its source after a newer request.");
-    Console.WriteLine("PASS: Stop/Home invalidates pending playback; newer media supersedes delayed image work.");
+    Assert(!gate.IsCurrent(0), "Generation zero must never be current.");
+    Assert(!gate.TryCommit(0, () => committed++), "Generation zero must never commit.");
+    Assert(!gate.IsCurrent(-1), "Negative generations must never be current.");
+    Assert(!gate.TryCommit(-1, () => committed++), "Negative generations must never commit.");
+
+    int repeatedInvalidationA = gate.Invalidate();
+    int repeatedInvalidationB = gate.Invalidate();
+    Assert(repeatedInvalidationB != repeatedInvalidationA, "Repeated invalidation did not advance.");
+    Assert(!gate.TryCommit(repeatedInvalidationA, () => committed++), "An older invalidation token committed.");
+    Assert(gate.TryCommit(repeatedInvalidationB, () => committed++), "The newest invalidation token could not commit.");
+
+    int beforeConcurrentCommit = gate.BeginRequest();
+    using var entered = new ManualResetEventSlim(false);
+    using var release = new ManualResetEventSlim(false);
+    Task<bool> commitTask = Task.Run(() => gate.TryCommit(beforeConcurrentCommit, () =>
+    {
+        entered.Set();
+        if (!release.Wait(TimeSpan.FromSeconds(5)))
+            throw new TimeoutException("Test commit callback was not released.");
+        committed++;
+    }));
+    Assert(entered.Wait(TimeSpan.FromSeconds(5)), "Concurrent commit callback did not start.");
+    Task<int> newerRequestTask = Task.Run(gate.BeginRequest);
+    await Task.Delay(60);
+    Assert(!newerRequestTask.IsCompleted, "A newer generation crossed an in-progress atomic commit.");
+    release.Set();
+    Assert(await commitTask, "The in-progress current commit unexpectedly failed.");
+    int concurrentNewer = await newerRequestTask;
+    Assert(gate.IsCurrent(concurrentNewer), "The request arriving after commit did not become current.");
+    Assert(!gate.TryCommit(beforeConcurrentCommit, () => committed++),
+        "A commit from before the concurrent newer request was accepted.");
+
+    int finalGeneration = gate.BeginRequest();
+    int callbackCount = 0;
+    Assert(gate.TryCommit(finalGeneration, () => callbackCount++), "Final current generation did not commit.");
+    Assert(gate.TryCommit(finalGeneration, () => callbackCount++), "A still-current generation could not commit twice.");
+    Assert(callbackCount == 2, "Repeated valid commits were not executed exactly twice.");
+    Assert(committed == 4, "Unexpected callback count in generation ordering tests.");
+
+    Console.WriteLine("PASS: playback generation gate rejects stale video/image commits and atomically serializes source attachment against newer requests.");
+    Console.WriteLine("PASS: 32 playback gate assertions cover invalidation, zero/negative tokens, repeated requests, and concurrent commit ordering.");
 }
 
 static async Task RunTcpRequestOrderingTestAsync()
@@ -82,6 +174,8 @@ static async Task RunTcpRequestOrderingTestAsync()
         await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
     Assert(newestContext.AcceptSequence == 2,
         "The complete newer request was not delivered while the older client was delayed.");
+    Assert(newestContext.Request.RawTarget == "/?url=https%3A%2F%2Fmedia.example%2Fnew.mp4",
+        "The HTTP parser did not preserve the exact encoded request target for HMAC signing.");
 
     var orderGate = new MediaRequestOrderGate();
     Assert(orderGate.TryAdvance(newestContext.AcceptSequence),
@@ -123,6 +217,156 @@ static async Task RunTcpRequestOrderingTestAsync()
     Console.WriteLine("PASS: newer TCP request is delivered while an older client is still sending headers.");
     Console.WriteLine("PASS: delayed older media request cannot replace a newer request.");
     Console.WriteLine("PASS: newer stop command invalidates the previously current media operation.");
+}
+
+
+static async Task RunTlsListenerHandshakeTestAsync()
+{
+    using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    var request = new CertificateRequest("CN=AboEzzat Receiver Test", key, HashAlgorithmName.SHA256);
+    request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+    request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+    request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+        new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, true));
+    using X509Certificate2 generated = request.CreateSelfSigned(
+        DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(2));
+    byte[] pfx = generated.Export(X509ContentType.Pkcs12);
+    using X509Certificate2 certificate = new(pfx, (string?)null, X509KeyStorageFlags.Exportable);
+    CryptographicOperations.ZeroMemory(pfx);
+
+    using var reservation = new TcpListener(IPAddress.Loopback, 0);
+    reservation.Start();
+    int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+    reservation.Stop();
+
+    using var listener = new TcpHttpListener(certificate);
+    listener.Prefixes.Add($"https://+:{port}/");
+    listener.Start();
+
+    using var client = new TcpClient();
+    await client.ConnectAsync(IPAddress.Loopback, port);
+    await WaitForAcceptedSequenceAsync(listener, 1);
+    using var tls = new SslStream(client.GetStream(), false, (_, _, _, _) => true);
+    try
+    {
+        await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = "AboEzzat Receiver Test",
+            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+        }, new CancellationTokenSource(TimeSpan.FromSeconds(8)).Token);
+    }
+    catch (Exception ex)
+    {
+        await Task.Delay(50);
+        throw new InvalidOperationException(
+            "TLS listener handshake failed. Server parser: " + (listener.LastParseError?.ToString() ?? "none"), ex);
+    }
+
+    const string rawTarget = "/play?source=cast%2Fmobile&token=a%2Fb";
+    const string bodyText = "{\"url\":\"https://media.example/new.mp4\",\"command\":\"play\"}";
+    byte[] body = Encoding.UTF8.GetBytes(bodyText);
+    string nonce = "0123456789abcdef0123456789abcdef";
+    string signature = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklm";
+    string wireHeaders =
+        $"POST {rawTarget} HTTP/1.1\r\n" +
+        $"Host: 127.0.0.1:{port}\r\n" +
+        "Content-Type: application/json; charset=utf-8\r\n" +
+        $"Content-Length: {body.Length}\r\n" +
+        "X-AboEzzat-Time: 1798850000000\r\n" +
+        $"X-AboEzzat-Nonce: {nonce}\r\n" +
+        $"X-AboEzzat-Signature: {signature}\r\n" +
+        "X-AboEzzat-Client: 123e4567-e89b-12d3-a456-426614174000\r\n" +
+        "Connection: close\r\n\r\n";
+    await tls.WriteAsync(Encoding.ASCII.GetBytes(wireHeaders));
+    await tls.WriteAsync(body);
+    await tls.FlushAsync();
+
+    TcpHttpListenerContext context;
+    try { context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+    catch (Exception ex)
+    {
+        throw new InvalidOperationException(
+            "TLS request was not parsed. Server parser: " + (listener.LastParseError?.ToString() ?? "none"), ex);
+    }
+
+    Assert(context.Request.Url.Scheme == "https", "TLS listener did not mark the request as HTTPS.");
+    Assert(context.Request.IsSecure, "TLS request security flag was not set.");
+    Assert(context.Request.HttpMethod == "POST", "TLS parser changed the HTTP method.");
+    Assert(context.Request.RawTarget == rawTarget, "TLS listener changed the raw encoded request target.");
+    Assert(context.Request.RawTarget.Contains("%2F", StringComparison.Ordinal), "Encoded slash was normalized.");
+    Assert(context.Request.RawTarget.Contains("token=a%2Fb", StringComparison.Ordinal), "Encoded query value was normalized.");
+    Assert(context.Request.ContentType == "application/json; charset=utf-8", "Content-Type metadata was lost.");
+    Assert(context.Request.Headers.TryGetValue("X-AboEzzat-Time", out var timestamp)
+        && timestamp == "1798850000000", "Signed timestamp header was not preserved.");
+    Assert(context.Request.Headers.TryGetValue("X-AboEzzat-Nonce", out var parsedNonce)
+        && parsedNonce == nonce, "Signed nonce header was not preserved.");
+    Assert(context.Request.Headers.TryGetValue("X-AboEzzat-Signature", out var parsedSignature)
+        && parsedSignature == signature, "HMAC signature header was not preserved.");
+    Assert(context.Request.Headers.TryGetValue("X-AboEzzat-Client", out var clientId)
+        && clientId == "123e4567-e89b-12d3-a456-426614174000", "Client identity header was not preserved.");
+    Assert(context.Request.Headers.TryGetValue("Host", out var host) && host == $"127.0.0.1:{port}",
+        "Host header was not preserved.");
+    Assert(context.Request.Body.Length == body.Length, "Raw request body length changed.");
+    Assert(context.Request.Body.Span.SequenceEqual(body), "Raw request body bytes changed.");
+    using (var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8, leaveOpen: true))
+        Assert(await reader.ReadToEndAsync() == bodyText, "Compatibility InputStream no longer exposes the request body.");
+    Assert(context.Request.QueryString["source"] == "cast/mobile", "Decoded query string compatibility changed.");
+    Assert(context.Request.QueryString["token"] == "a/b", "Decoded query parameter compatibility changed.");
+    Assert(tls.SslProtocol is SslProtocols.Tls12 or SslProtocols.Tls13,
+        "TLS listener negotiated an unsupported protocol.");
+
+    context.Response.StatusCode = 204;
+    context.Response.Close();
+    byte[] response = new byte[512];
+    int read = await tls.ReadAsync(response.AsMemory(), new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
+    string responseText = Encoding.ASCII.GetString(response, 0, read);
+    Assert(responseText.StartsWith("HTTP/1.1 204 No Content", StringComparison.Ordinal),
+        "TLS listener did not return its HTTP response through the encrypted stream.");
+
+    Console.WriteLine("PASS: HTTPS listener completes TLS 1.2/1.3 handshake and serves requests over SslStream.");
+    Console.WriteLine("PASS: 19 TLS metadata assertions preserve raw target, signed headers, JSON bytes, query compatibility, and secure transport state.");
+}
+
+static async Task RunAmbiguousHttpHeaderRejectionTestAsync()
+{
+    using var reservation = new TcpListener(IPAddress.Loopback, 0);
+    reservation.Start();
+    int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+    reservation.Stop();
+
+    using var listener = new TcpHttpListener();
+    listener.Prefixes.Add($"http://+:{port}/");
+    listener.Start();
+
+    async Task SendAsync(long sequence, string headers)
+    {
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        string request = $"GET /probe?seq={sequence} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Connection: close\r\n\r\n";
+        await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes(request));
+        await WaitForAcceptedSequenceAsync(listener, sequence);
+    }
+
+    await SendAsync(1, "X-AboEzzat-Time: 100\r\nX-AboEzzat-Time: 101\r\n");
+    await SendAsync(2, "Content-Length: 0\r\nContent-Length: 0\r\n");
+    await SendAsync(3, "Transfer-Encoding: chunked\r\n");
+    await SendAsync(4, "Host: attacker.example\r\n");
+
+    using var validClient = new TcpClient();
+    await validClient.ConnectAsync(IPAddress.Loopback, port);
+    await WaitForAcceptedSequenceAsync(listener, 5);
+    await validClient.GetStream().WriteAsync(Encoding.ASCII.GetBytes(
+        $"GET /probe?seq=5 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+
+    TcpHttpListenerContext context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(context.AcceptSequence == 5, "An ambiguous request was allowed through ahead of the valid request.");
+    Assert(context.Request.RawTarget == "/probe?seq=5", "Valid request target changed after malformed requests.");
+    context.Response.Close();
+
+    Console.WriteLine("PASS: duplicate Cast authentication headers are rejected.");
+    Console.WriteLine("PASS: duplicate Content-Length headers are rejected.");
+    Console.WriteLine("PASS: unsupported Transfer-Encoding is rejected without blocking later clients.");
+    Console.WriteLine("PASS: duplicate Host headers are rejected.");
 }
 
 static async Task WaitForAcceptedSequenceAsync(TcpHttpListener listener, long expected)
