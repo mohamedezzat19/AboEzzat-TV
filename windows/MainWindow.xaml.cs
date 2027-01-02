@@ -1778,7 +1778,7 @@ public partial class MainWindow : Window
     private async void ShowImage(Uri uri, IReadOnlyDictionary<string, string>? headers = null)
     {
         ClearIncomingQueueSession();
-        int imageRequestVersion = _playbackRequestGate.BeginRequest();
+        long imageRequestVersion = _playbackRequestGate.BeginRequest();
         SaveCurrentResumePosition();
         _resumeSaveTimer.Stop();
         _controlsTimer.Stop();
