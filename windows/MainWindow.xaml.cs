@@ -12,12 +12,18 @@ using System.Windows.Threading;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using QRCoder;
 
 namespace AboEzzatReceiver.Windows;
 
 public partial class MainWindow : Window
 {
     private const int ReceiverPort = 8081;
+    private ReceiverTlsIdentity? _tlsIdentity;
+    private ReceiverPairingStore? _pairingStore;
+    private ReceiverRequestAuthenticator? _requestAuthenticator;
+    private string _activePairingCode = string.Empty;
+    private readonly DispatcherTimer _pairingRefreshTimer = new() { Interval = TimeSpan.FromMinutes(4) };
     private const int DiscoveryPort = 37020;
     private const string DiscoveryGroup = "239.255.42.99";
     private readonly VlcAudioPlayback AudioPlayer;
@@ -132,7 +138,8 @@ public partial class MainWindow : Window
         _controlsHideTimer.Tick += (_, _) => HidePlaybackControlsIfNeeded();
         _resumeSaveTimer.Tick += (_, _) => SaveCurrentResumePosition();
         _imageSlideshowTimer.Tick += (_, _) => AdvanceImage(1);
-        Closed += (_, _) => { SaveCurrentResumePosition(); SaveResumePositions(); StopServer(); StopAudioDeck(); AudioPlayer.Dispose(); VideoPlayer.Dispose(); };
+        _pairingRefreshTimer.Tick += (_, _) => RefreshPairingCode();
+        Closed += (_, _) => { SaveCurrentResumePosition(); SaveResumePositions(); StopServer(); StopAudioDeck(); AudioPlayer.Dispose(); VideoPlayer.Dispose(); _pairingRefreshTimer.Stop(); _tlsIdentity?.Dispose(); };
     }
 
     private const string AndroidWelcomeBackgroundUrl =
@@ -223,12 +230,20 @@ public partial class MainWindow : Window
         try
         {
             _serverCts = new CancellationTokenSource();
-            _listener = new TcpHttpListener();
-            // This project uses its own TcpListener-based HTTP server (TcpHttpListener.cs).
-            // It binds directly to TCP 8081 and does not use Windows HTTP.sys or URLACL reservations.
-            _listener.Prefixes.Add($"http://+:{ReceiverPort}/");
+            // Android Cast trusts the SHA-256 certificate fingerprint from the pairing QR.
+            // Keep one DPAPI-protected identity for this Windows user so saved pins remain valid.
+            _tlsIdentity = ReceiverTlsIdentity.LoadOrCreate();
+            string stateDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AboEzzatReceiver");
+            _pairingStore = new ReceiverPairingStore(stateDirectory);
+            _requestAuthenticator = new ReceiverRequestAuthenticator(Path.Combine(stateDirectory, "request-replay.json"));
+            _activePairingCode = _pairingStore.CreatePairingCode();
+            UpdatePairingPresentation();
+            _pairingRefreshTimer.Start();
+            _listener = new TcpHttpListener(_tlsIdentity.Certificate);
+            // The Cast endpoint is pinned HTTPS on the Android-compatible port 8081.
+            _listener.Prefixes.Add($"https://+:{ReceiverPort}/");
             _listener.Start();
-            ReceiverStatusText.Text = "● الاستقبال يعمل — جاهز للاستقبال";
+            ReceiverStatusText.Text = "● الاستقبال المشفر يعمل — جاهز للربط والاستقبال";
             ReceiverStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 222, 151));
             _ = Task.Run(() => ListenLoopAsync(_serverCts.Token));
             _ = Task.Run(() => ProcessIncomingRequestsAsync(_serverCts.Token));
@@ -236,11 +251,150 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            _pairingRefreshTimer.Stop();
+            _listener?.Stop();
             ReceiverStatusText.Text = "● تعذّر تشغيل خدمة الاستقبال";
             ReceiverStatusText.Foreground = Brushes.OrangeRed;
             MessageBox.Show($"تعذّر تشغيل منفذ {ReceiverPort}. تأكد أن المنفذ غير مستخدم وأن جدار حماية Windows يسمح بالاتصال على الشبكة الخاصة.\n{ex.Message}",
                 "AboEzzat Receiver", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
+    }
+
+    private void RefreshPairingCode()
+    {
+        try
+        {
+            if (_pairingStore is null || _tlsIdentity is null) return;
+            _activePairingCode = _pairingStore.CreatePairingCode();
+            UpdatePairingPresentation();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Could not refresh receiver pairing code: {ex.Message}");
+        }
+    }
+
+    private void UpdatePairingPresentation()
+    {
+        if (_tlsIdentity is null || string.IsNullOrWhiteSpace(_activePairingCode)) return;
+        string host = GetLocalIPv4();
+        string fingerprint = _tlsIdentity.Fingerprint;
+        var payload = new
+        {
+            host,
+            port = ReceiverPort,
+            code = _activePairingCode,
+            fingerprint,
+            name = "AboEzzat Receiver"
+        };
+        byte[] png = new PngByteQRCode(new QRCodeGenerator().CreateQrCode(
+            JsonSerializer.Serialize(payload), QRCodeGenerator.ECCLevel.M)).GetGraphic(7);
+        var bitmap = new BitmapImage();
+        using (var stream = new MemoryStream(png))
+        {
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.StreamSource = stream;
+            bitmap.EndInit();
+            bitmap.Freeze();
+        }
+        PairingQrImage.Source = bitmap;
+        PairingCodeText.Text = $"رمز الربط: {_activePairingCode}";
+        PairingFingerprintText.Text = $"بصمة TLS: {fingerprint}";
+        IpText.Text = $"{host}:{ReceiverPort}";
+    }
+
+    private async Task<bool> HandleSecureCastRequestAsync(TcpHttpListenerContext ctx)
+    {
+        var request = ctx.Request;
+        string path = request.Url.AbsolutePath;
+        if (!request.IsSecure)
+        {
+            await WriteReceiverResponseAsync(ctx, 426,
+                "{\"error\":\"https-required\"}", "application/json; charset=utf-8");
+            return true;
+        }
+
+        if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase)
+            && path.Equals("/pair", StringComparison.Ordinal))
+        {
+            if (!ReceiverSecureRoutePolicy.TryClassify(request.HttpMethod, request.RawTarget,
+                    request.ContentType, request.Body.Length, out var pairKind, out _, out var pairError)
+                || pairKind != ReceiverSecureRouteKind.Pairing || request.RawTarget != "/pair")
+            {
+                await WriteReceiverResponseAsync(ctx, 400,
+                    JsonSerializer.Serialize(new { error = pairError }), "application/json; charset=utf-8");
+                return true;
+            }
+            try
+            {
+                using var json = JsonDocument.Parse(request.Body);
+                var root = json.RootElement;
+                string code = root.TryGetProperty("code", out var codeValue) ? codeValue.GetString() ?? "" : "";
+                string clientId = root.TryGetProperty("client_id", out var idValue) ? idValue.GetString() ?? "" : "";
+                if (_pairingStore is null || !_pairingStore.TryPair(code, clientId, DateTimeOffset.UtcNow,
+                        out string secret, out string pairingError))
+                {
+                    await WriteReceiverResponseAsync(ctx, 403,
+                        JsonSerializer.Serialize(new { paired = false, error = pairingError }),
+                        "application/json; charset=utf-8");
+                    return true;
+                }
+                await WriteReceiverResponseAsync(ctx, 200,
+                    JsonSerializer.Serialize(new { paired = true, secret }),
+                    "application/json; charset=utf-8");
+                RefreshPairingCode();
+                return true;
+            }
+            catch (JsonException)
+            {
+                await WriteReceiverResponseAsync(ctx, 400,
+                    "{\"paired\":false,\"error\":\"invalid-json\"}", "application/json; charset=utf-8");
+                return true;
+            }
+        }
+
+        if (!ReceiverSecureRoutePolicy.TryClassify(request.HttpMethod, request.RawTarget,
+                request.ContentType, request.Body.Length, out _, out int maxBody, out string routeError)
+            || request.Body.Length > maxBody)
+        {
+            await WriteReceiverResponseAsync(ctx, 404,
+                JsonSerializer.Serialize(new { error = routeError }), "application/json; charset=utf-8");
+            return true;
+        }
+
+        string? clientId = request.Headers.TryGetValue("X-AboEzzat-Client", out var id) ? id : null;
+        string? secretValue = null;
+        if (_pairingStore is null || !_pairingStore.TryGetSecret(clientId, out secretValue))
+        {
+            await WriteReceiverResponseAsync(ctx, 401,
+                "{\"error\":\"pairing-required\"}", "application/json; charset=utf-8");
+            return true;
+        }
+        bool authenticated = _requestAuthenticator is not null
+            && _requestAuthenticator.TryValidate(request.HttpMethod, request.RawTarget, request.Body.Span,
+                request.Headers.TryGetValue("X-AboEzzat-Time", out var timestamp) ? timestamp : null,
+                request.Headers.TryGetValue("X-AboEzzat-Nonce", out var nonce) ? nonce : null,
+                request.Headers.TryGetValue("X-AboEzzat-Signature", out var signature) ? signature : null,
+                clientId, secretValue, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out string authError);
+        if (!authenticated)
+        {
+            await WriteReceiverResponseAsync(ctx, 401,
+                JsonSerializer.Serialize(new { error = authError }), "application/json; charset=utf-8");
+            return true;
+        }
+        return false;
+    }
+
+    private static async Task WriteReceiverResponseAsync(TcpHttpListenerContext ctx, int status,
+        string body, string contentType)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(body);
+        ctx.Response.StatusCode = status;
+        ctx.Response.ContentType = contentType;
+        ctx.Response.ContentLength64 = bytes.Length;
+        await ctx.Response.OutputStream.WriteAsync(bytes);
+        ctx.Response.Close();
     }
 
     private async Task ListenLoopAsync(CancellationToken token)
@@ -307,6 +461,7 @@ public partial class MainWindow : Window
         var mediaHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
+            if (await HandleSecureCastRequestAsync(ctx)) return;
             var request = ctx.Request;
             if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase)
                 && request.Url?.AbsolutePath.Equals("/play", StringComparison.OrdinalIgnoreCase) == true)
@@ -2266,6 +2421,7 @@ public partial class MainWindow : Window
     {
         try
         {
+            _pairingRefreshTimer.Stop();
             _serverCts?.Cancel();
             _incomingRequests.Writer.TryComplete();
             while (_incomingRequests.Reader.TryRead(out var pending))
