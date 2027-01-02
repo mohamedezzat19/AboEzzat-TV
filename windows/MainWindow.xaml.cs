@@ -266,7 +266,7 @@ public partial class MainWindow : Window
         {
             if (_pairingStore is null || _tlsIdentity is null) return;
             _activePairingCode = _pairingStore.CreatePairingCode();
-            UpdatePairingPresentation();
+            Dispatcher.Invoke(UpdatePairingPresentation);
         }
         catch (Exception ex)
         {
@@ -332,8 +332,11 @@ public partial class MainWindow : Window
                 var root = json.RootElement;
                 string code = root.TryGetProperty("code", out var codeValue) ? codeValue.GetString() ?? "" : "";
                 string clientId = root.TryGetProperty("client_id", out var idValue) ? idValue.GetString() ?? "" : "";
-                if (_pairingStore is null || !_pairingStore.TryPair(code, clientId, DateTimeOffset.UtcNow,
-                        out string secret, out string pairingError))
+                string secret = string.Empty;
+                string pairingError = "pairing-store-unavailable";
+                bool paired = _pairingStore is not null
+                    && _pairingStore.TryPair(code, clientId, DateTimeOffset.UtcNow, out secret, out pairingError);
+                if (!paired)
                 {
                     await WriteReceiverResponseAsync(ctx, 403,
                         JsonSerializer.Serialize(new { paired = false, error = pairingError }),
@@ -371,12 +374,13 @@ public partial class MainWindow : Window
                 "{\"error\":\"pairing-required\"}", "application/json; charset=utf-8");
             return true;
         }
+        string authError = "authenticator-unavailable";
         bool authenticated = _requestAuthenticator is not null
             && _requestAuthenticator.TryValidate(request.HttpMethod, request.RawTarget, request.Body.Span,
                 request.Headers.TryGetValue("X-AboEzzat-Time", out var timestamp) ? timestamp : null,
                 request.Headers.TryGetValue("X-AboEzzat-Nonce", out var nonce) ? nonce : null,
                 request.Headers.TryGetValue("X-AboEzzat-Signature", out var signature) ? signature : null,
-                clientId, secretValue, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out string authError);
+                clientId, secretValue, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out authError);
         if (!authenticated)
         {
             await WriteReceiverResponseAsync(ctx, 401,
