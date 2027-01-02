@@ -53,6 +53,14 @@ public static class ReceiverSecureRoutePolicy
                 error = "pairing-code-must-not-be-in-url";
                 return false;
             }
+            if (path.Equals("/", StringComparison.Ordinal) && contentLength == 0
+                && (rawTarget.Equals("/?command=status", StringComparison.OrdinalIgnoreCase)
+                    || rawTarget.Equals("/?command=ping", StringComparison.OrdinalIgnoreCase)))
+            {
+                kind = ReceiverSecureRouteKind.Diagnostics;
+                error = string.Empty;
+                return true;
+            }
             if (path.Equals("/diagnostics/latest", StringComparison.OrdinalIgnoreCase)
                 || path.Equals("/diagnostics/recent", StringComparison.OrdinalIgnoreCase))
             {
@@ -75,7 +83,7 @@ public static class ReceiverSecureRoutePolicy
             return false;
         }
 
-        if (path.Equals("/pair", StringComparison.Ordinal))
+        if (path.Equals("/pair", StringComparison.Ordinal) && rawTarget == "/pair")
         {
             maximumBodyLength = 1024;
             if (contentLength == 0 || contentLength > maximumBodyLength)
