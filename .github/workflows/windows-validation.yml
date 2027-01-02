@@ -1,0 +1,30 @@
+name: Windows Receiver validation
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "windows/**"
+      - "windows.Tests/**"
+      - ".github/workflows/windows-validation.yml"
+  pull_request:
+    paths:
+      - "windows/**"
+      - "windows.Tests/**"
+      - ".github/workflows/windows-validation.yml"
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Run receiver regression checks
+        run: dotnet run --project windows.Tests/AboEzzatReceiver.Windows.Tests.csproj --configuration Release
+      - name: Build Windows receiver
+        run: dotnet build windows/AboEzzatReceiver.Windows.csproj --configuration Release
