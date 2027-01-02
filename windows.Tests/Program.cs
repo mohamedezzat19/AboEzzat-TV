@@ -43,6 +43,25 @@ static void RunPlaybackRequestGateTests()
     Assert(gate.IsCurrent(laterVideo),
         "The newest media request was not current.");
 
+    // Exercise repeated replacement/invalidation cycles, not just one A→B transition.
+    // Twenty independent stale generations must never become current again.
+    for (int cycle = 0; cycle < 20; cycle++)
+    {
+        long stale = gate.BeginRequest();
+        long newest = gate.BeginRequest();
+        Assert(!gate.IsCurrent(stale), $"Stale generation {cycle} became current after replacement.");
+        Assert(gate.IsCurrent(newest), $"Newest generation {cycle} was not current.");
+        gate.Invalidate();
+        Assert(!gate.IsCurrent(newest), $"Generation {cycle} survived invalidation.");
+    }
+
+    // A burst of requests must leave only the final generation eligible to attach.
+    var burst = Enumerable.Range(0, 64).Select(_ => gate.BeginRequest()).ToArray();
+    Assert(burst.Distinct().Count() == burst.Length, "Playback generations were not unique.");
+    Assert(burst.All(generation => generation == burst[^1] || !gate.IsCurrent(generation)),
+        "An older generation remained current after a 64-request burst.");
+    Assert(gate.IsCurrent(burst[^1]), "The last generation in the request burst was not current.");
+
     Console.WriteLine("PASS: a delayed old video continuation cannot re-attach its source after a newer request.");
     Console.WriteLine("PASS: Stop/Home invalidates pending playback; newer media supersedes delayed image work.");
 }
