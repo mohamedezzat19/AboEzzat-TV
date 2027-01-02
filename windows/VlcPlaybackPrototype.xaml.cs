@@ -23,6 +23,7 @@ public partial class VlcPlaybackPrototype : UserControl, IDisposable
     private int _hasStartedCurrentSource;
     private double _volume = 0.8;
     private bool _isMuted;
+    private int _disposed;
 
     public event RoutedEventHandler? MediaOpened;
     public event RoutedEventHandler? MediaEnded;
@@ -64,6 +65,7 @@ public partial class VlcPlaybackPrototype : UserControl, IDisposable
         get => _source;
         set
         {
+            ThrowIfDisposed();
             if (value is null)
             {
                 Stop();
@@ -136,6 +138,7 @@ public partial class VlcPlaybackPrototype : UserControl, IDisposable
 
     public void Play()
     {
+        if (Volatile.Read(ref _disposed) != 0) return;
         if (_currentMedia is not null)
         {
             _mediaPlayer.Volume = (int)Math.Round(_volume * 100);
@@ -144,21 +147,41 @@ public partial class VlcPlaybackPrototype : UserControl, IDisposable
         }
     }
 
-    public void Pause() => _mediaPlayer.Pause();
+    public void Pause()
+    {
+        if (Volatile.Read(ref _disposed) == 0) _mediaPlayer.Pause();
+    }
 
     public void Resume() => Play();
 
     public void Stop()
     {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        StopCore();
+    }
+
+    private void StopCore()
+    {
         Interlocked.Exchange(ref _hasStartedCurrentSource, 0);
         Interlocked.Increment(ref _sourceGeneration);
-        _mediaPlayer.Stop();
-        _currentMedia?.Dispose();
-        _currentMedia = null;
+        try { _mediaPlayer.Stop(); }
+        finally
+        {
+            _currentMedia?.Dispose();
+            _currentMedia = null;
+            _source = null;
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new ObjectDisposedException(nameof(VlcPlaybackPrototype));
     }
 
     private void OnMediaPlaying()
     {
+        if (Volatile.Read(ref _disposed) != 0) return;
         Interlocked.Exchange(ref _hasStartedCurrentSource, 1);
         long generation = Interlocked.Read(ref _sourceGeneration);
         if (Interlocked.Exchange(ref _openedGeneration, generation) == generation) return;
@@ -194,10 +217,11 @@ public partial class VlcPlaybackPrototype : UserControl, IDisposable
 
     public void Dispose()
     {
-        Stop();
-        VlcView.MediaPlayer = null;
-        VlcView.Dispose();
-        _mediaPlayer.Dispose();
-        _libVlc.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { StopCore(); } catch { }
+        try { VlcView.MediaPlayer = null; } catch { }
+        try { VlcView.Dispose(); } catch { }
+        try { _mediaPlayer.Dispose(); } catch { }
+        try { _libVlc.Dispose(); } catch { }
     }
 }
