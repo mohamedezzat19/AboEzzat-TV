@@ -331,11 +331,11 @@ public partial class MainWindow : Window
                 using var json = JsonDocument.Parse(request.Body);
                 var root = json.RootElement;
                 string code = root.TryGetProperty("code", out var codeValue) ? codeValue.GetString() ?? "" : "";
-                string clientId = root.TryGetProperty("client_id", out var idValue) ? idValue.GetString() ?? "" : "";
+                string pairClientId = root.TryGetProperty("client_id", out var idValue) ? idValue.GetString() ?? "" : "";
                 string secret = string.Empty;
                 string pairingError = "pairing-store-unavailable";
                 bool paired = _pairingStore is not null
-                    && _pairingStore.TryPair(code, clientId, DateTimeOffset.UtcNow, out secret, out pairingError);
+                    && _pairingStore.TryPair(code, pairClientId, DateTimeOffset.UtcNow, out secret, out pairingError);
                 if (!paired)
                 {
                     await WriteReceiverResponseAsync(ctx, 403,
